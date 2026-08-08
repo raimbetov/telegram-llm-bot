@@ -84,11 +84,15 @@ def get_video_info(url: str) -> Dict[str, Any]:
                 "error": "Could not extract video ID from URL"
             }
 
-        # Try to get video info using yt-dlp
+        # Prefer yt-dlp (title, channel, duration, description), but fall back
+        # to transcript-only on *any* failure. Catching ImportError alone meant
+        # a yt-dlp extraction error -- routine, since YouTube changes formats
+        # faster than the pin gets bumped -- aborted the whole lookup even
+        # though the transcript was still reachable.
         try:
             return _get_info_yt_dlp(video_id, url)
-        except ImportError:
-            logger.warning("yt-dlp not available, trying youtube-transcript-api only")
+        except Exception as e:
+            logger.warning(f"yt-dlp lookup failed ({e}); falling back to transcript only")
             return _get_info_transcript_api(video_id, url)
 
     except Exception as e:
@@ -143,14 +147,19 @@ def _get_info_transcript_api(video_id: str, url: str) -> Dict[str, Any]:
         "success": True,
         "video_id": video_id,
         "title": f"YouTube Video {video_id}",
-        "description": "Video info not available (install yt-dlp for full details)",
+        "description": "Video metadata unavailable; transcript only.",
     }
 
     try:
         transcript = _get_transcript(video_id)
         result["transcript"] = transcript
+        if not transcript:
+            # Nothing usable came back from either source.
+            result["success"] = False
+            result["error"] = "No metadata and no transcript could be retrieved for this video"
     except Exception as e:
         logger.error(f"Could not get transcript: {e}")
+        result["success"] = False
         result["transcript"] = None
         result["error"] = f"Could not retrieve transcript: {str(e)}"
 
@@ -175,13 +184,11 @@ def _get_transcript(video_id: str) -> Optional[str]:
         )
 
     try:
-        # Get transcript (tries to get English by default, falls back to auto-generated)
-        transcript_list = YouTubeTranscriptApi.get_transcript(video_id)
-
-        # Combine all transcript entries
-        full_transcript = ' '.join([entry['text'] for entry in transcript_list])
-
-        return full_transcript
+        # youtube-transcript-api 1.x is instance-based; the 0.x classmethod
+        # `get_transcript` was removed. `fetch` returns a FetchedTranscript,
+        # which iterates as snippet objects rather than dicts.
+        fetched = YouTubeTranscriptApi().fetch(video_id)
+        return ' '.join(snippet.text for snippet in fetched)
 
     except Exception as e:
         logger.warning(f"Could not get transcript for {video_id}: {e}")

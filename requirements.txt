@@ -3,8 +3,8 @@ python-telegram-bot==20.8
 python-dotenv==1.0.0
 
 # LLM providers
-anthropic==0.39.0
-openai==1.58.1
+anthropic==0.121.0
+openai==2.53.0
 
 # Web scraping and tools
 requests==2.32.3
@@ -12,10 +12,15 @@ beautifulsoup4==4.12.3
 lxml==5.3.0
 
 # YouTube tools
-yt-dlp==2024.11.4
-youtube-transcript-api==0.6.2
+# yt-dlp goes stale fast; when extraction starts failing, bump it first.
+yt-dlp==2026.7.4
+# 1.x is instance-based (`YouTubeTranscriptApi().fetch`); 0.x classmethods are gone.
+youtube-transcript-api==1.2.4
 
 # Search tools
+tavily-python==0.7.27
+# duckduckgo-search is unauthenticated scraping and is currently hard
+# rate-limited (202 on every backend). Kept only as a fallback engine.
 duckduckgo-search==6.3.5
 
 # Optional: Playwright for JavaScript-heavy sites
@@ -24,6 +29,3 @@ duckduckgo-search==6.3.5
 
 # Optional: Brave Search API
 # No additional package needed, uses requests
-
-# Optional: Tavily Search API
-# tavily-python==0.5.0

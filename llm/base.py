@@ -8,14 +8,7 @@ without changing the bot's core logic.
 
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
-from dataclasses import dataclass
-
-
-@dataclass
-class Message:
-    """Represents a chat message with role and content."""
-    role: str  # 'user', 'assistant', or 'system'
-    content: str
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -24,6 +17,28 @@ class ToolCall:
     id: str
     name: str
     arguments: Dict[str, Any]
+
+
+@dataclass
+class Message:
+    """
+    Represents a chat message.
+
+    Tool calling needs more than role+content: the provider has to be able to
+    reconstruct the exact assistant turn that requested a tool, and pair each
+    result back to it by id. Providers translate these fields into their own
+    wire format (OpenAI `tool_calls` / `role: tool`, Anthropic `tool_use` /
+    `tool_result` blocks), so the bot never deals in provider-specific shapes.
+    """
+    role: str  # 'user', 'assistant', 'system', or 'tool'
+    content: str = ""
+
+    # Set on an 'assistant' message that requested one or more tools.
+    tool_calls: Optional[List[ToolCall]] = None
+
+    # Set on a 'tool' message; must match the id of the originating ToolCall.
+    tool_call_id: Optional[str] = None
+    name: Optional[str] = None  # tool name, for logging and OpenAI's optional field
 
 
 @dataclass

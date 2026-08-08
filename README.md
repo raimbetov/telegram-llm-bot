@@ -9,11 +9,13 @@ A powerful Telegram bot that integrates with multiple LLM providers (Anthropic C
 - **Group Chat Support**: Responds when mentioned with `@botname` in groups, or to all messages in direct chats
 - **Forwarded/Replied Messages**: Analyzes forwarded or replied-to messages when you mention the bot
 - **Built-in Tools**:
-  - Web search (DuckDuckGo, Brave Search, Tavily)
-  - URL fetching and web scraping
+  - Web search (Tavily or Brave; DuckDuckGo is currently rate-limited, see below)
+  - URL fetching and web scraping, with a guard against non-public addresses
   - YouTube video transcript extraction
 - **Custom Commands**: Natural language commands like "verify claims", "provide context", "explain simply"
 - **Tool Calling**: Native function calling support for compatible LLMs
+- **Persistent History**: Conversations survive restarts (SQLite)
+- **Rate Limiting**: Per-user request cap, on by default
 
 ## Architecture
 
@@ -21,16 +23,19 @@ The bot is designed with a clean abstraction layer that separates concerns:
 
 ```
 telegram-llm-bot/
-├── bot.py                 # Main bot logic
+├── bot.py                 # Main bot logic, handlers, tool loop
+├── formatting.py          # Message chunking + Markdown -> Telegram HTML
+├── storage.py             # SQLite conversation history
 ├── llm/                   # LLM abstraction layer
 │   ├── __init__.py
-│   ├── base.py           # Abstract LLM interface
+│   ├── base.py           # Abstract LLM interface + Message/ToolCall types
 │   └── providers.py      # Concrete implementations (Anthropic, OpenAI, etc.)
 ├── tools/                 # Bot tools/capabilities
 │   ├── __init__.py
-│   ├── web_tools.py      # URL fetching and web scraping
+│   ├── web_tools.py      # URL fetching, web scraping, SSRF guard
 │   ├── youtube_tools.py  # YouTube video info and transcripts
 │   └── search_tools.py   # Web search functionality
+├── tests/                 # pytest suite (run: python -m pytest)
 ├── requirements.txt
 ├── .env.example
 └── README.md
@@ -107,15 +112,17 @@ Claude offers excellent instruction-following and tool use capabilities.
 TELEGRAM_TOKEN=your_telegram_bot_token
 LLM_PROVIDER=anthropic
 LLM_API_KEY=sk-ant-api03-xxx
-LLM_MODEL=claude-3-5-sonnet-20241022
+LLM_MODEL=claude-sonnet-5
 ```
 
 Get your API key from: https://console.anthropic.com/
 
 **Available Models**:
-- `claude-3-5-sonnet-20241022` (Recommended - best balance)
-- `claude-3-opus-20240229` (Most capable)
-- `claude-3-haiku-20240307` (Fastest, most economical)
+- `claude-sonnet-5` (Recommended - best balance)
+- `claude-opus-5` (Most capable)
+- `claude-haiku-4-5-20251001` (Fastest, most economical)
+
+Check the Anthropic docs for the current model list before pinning one.
 
 ### OpenAI
 
@@ -215,7 +222,7 @@ The bot supports two modes of tool integration:
 
 For providers that support function calling:
 
-1. Tools are defined with JSON schemas in [bot.py](bot.py:165)
+1. Tools are defined with JSON schemas in the `TOOLS` list in [bot.py](bot.py)
 2. The LLM can request tool execution in its response
 3. Bot executes the tool and adds results to conversation history
 4. LLM generates a final response using the tool results
@@ -232,10 +239,18 @@ For providers without native tool calling:
 
 Each chat (direct or group) has its own conversation history:
 
-- Stored in-memory (cleared on bot restart)
+- Persisted to SQLite at `DB_PATH` (default `history.db`), so it survives restarts
 - Limited to `MAX_HISTORY_MESSAGES` (default: 20) to manage token usage
 - Includes system message, user messages, and assistant responses
 - Tool results are added to history for context
+
+`MAX_HISTORY_MESSAGES` is a **soft** limit during a tool exchange. Trimming never
+splits an assistant's tool calls from the results answering them — both providers
+reject that — so a turn in progress is kept whole even if it exceeds the budget.
+
+On Railway and similar platforms the container filesystem is ephemeral. Point
+`DB_PATH` at a mounted volume if you want history to survive redeploys; without
+one it still survives ordinary restarts and crashes.
 
 To clear history in a chat, use the `/clear` command.
 
@@ -298,7 +313,11 @@ Bot: [Searches and provides context]
 ## Available Commands
 
 - `/start` - Show welcome message and bot capabilities
+- `/help` - Same as `/start`
 - `/clear` - Clear conversation history for the current chat
+- `/chatid` - Show chat and user IDs (whitelisted users only; useful for filling in `ALLOWED_GROUPS`)
+
+These are registered with Telegram at startup, so they appear in the client's command menu.
 
 ## Advanced Configuration
 
@@ -306,9 +325,10 @@ Bot: [Searches and provides context]
 
 The bot supports multiple search engines:
 
-**DuckDuckGo** (Default, no API key needed):
+**Tavily** (Default; free tier, built for LLM agents — https://tavily.com/):
 ```bash
-SEARCH_ENGINE=duckduckgo
+SEARCH_ENGINE=tavily
+TAVILY_API_KEY=your_tavily_api_key
 ```
 
 **Brave Search** (Requires API key from https://brave.com/search/api/):
@@ -317,10 +337,43 @@ SEARCH_ENGINE=brave
 BRAVE_API_KEY=your_brave_api_key
 ```
 
-**Tavily** (Requires API key from https://tavily.com/):
+**DuckDuckGo** (no API key needed, but **currently unusable**):
 ```bash
-SEARCH_ENGINE=tavily
-TAVILY_API_KEY=your_tavily_api_key
+SEARCH_ENGINE=duckduckgo
+```
+
+DuckDuckGo support is unauthenticated scraping, and it now returns
+`202 Ratelimit` on every backend (`api`, `html`, `lite`). It is kept as a
+fallback engine only — don't rely on it.
+
+### Access Control
+
+By default the bot responds to **anyone** who finds it, spending your API budget.
+Restrict it with comma-separated ID allowlists:
+
+```bash
+ALLOWED_USERS=123456789,987654321        # who may DM the bot
+ALLOWED_GROUPS=-1001234567890            # which groups it works in
+```
+
+Leave both empty to keep the bot public. The check keys off the chat ID's sign:
+negative IDs are groups (checked against `ALLOWED_GROUPS`), positive IDs are
+direct messages (checked against `ALLOWED_USERS`).
+
+To find an ID, send `/chatid` in the chat. That command deliberately bypasses the
+*group* check — otherwise you could never discover a new group's ID to allowlist
+it — but it still requires you to be in `ALLOWED_USERS`.
+
+A malformed ID is logged as an error and skipped rather than crashing the bot,
+so check startup logs for `contains a malformed ID` after editing these.
+
+### Other Settings
+
+```bash
+ENABLE_TOOLS=true          # false disables web search, URL fetch, and YouTube tools
+DB_PATH=history.db         # where conversation history is persisted
+RATE_LIMIT_PER_MINUTE=12   # per-user cap; 0 disables
+LLM_MAX_RETRIES=3          # attempts per LLM call; retries 429/5xx with backoff
 ```
 
 ### Playwright for JavaScript Sites
@@ -338,7 +391,10 @@ Some websites require JavaScript rendering. To enable Playwright:
    playwright install
    ```
 
-3. The bot will automatically use Playwright when needed
+3. Pass `use_playwright=True` to `fetch_url()`
+
+Note: this is **not** wired up automatically. `fetch_url()` accepts the flag but
+nothing in `bot.py` ever sets it, so installing Playwright alone changes nothing.
 
 ### Conversation History Limit
 
@@ -350,24 +406,34 @@ MAX_HISTORY_MESSAGES=30  # Increase for more context (uses more tokens)
 
 ## Troubleshooting
 
+See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for the full guide.
+
 ### Bot doesn't respond in groups
 
 Make sure you:
 1. Added the bot to the group
 2. Mention the bot with `@botname` in your message
-3. Check bot logs for errors
+3. Added the group's ID to `ALLOWED_GROUPS` (send `/chatid` to find it)
+4. Check bot logs for errors, including `contains a malformed ID`
+
+### Search returns nothing / `202 Ratelimit`
+
+`SEARCH_ENGINE` is still `duckduckgo`. Set it to `tavily` and add `TAVILY_API_KEY`.
 
 ### Tool calling not working
 
+- Check `ENABLE_TOOLS` isn't set to `false`
 - Verify your LLM provider supports tool calling
-- Check logs to see if tools are being invoked
-- For OpenAI-compatible providers, some may not support function calling
+- Check logs — every tool call is logged with its arguments. Arguments coming
+  through as `{}` means the schema isn't reaching the model
+- Some OpenAI-compatible providers accept `tools` and silently ignore it
 
 ### Rate limiting errors
 
-- Reduce `MAX_HISTORY_MESSAGES` to use fewer tokens
-- Add delays between requests
-- Check your API provider's rate limits
+- "You're sending messages faster than I can keep up" is the bot's own limit —
+  tune `RATE_LIMIT_PER_MINUTE`
+- Provider 429s are retried automatically with backoff (`LLM_MAX_RETRIES`)
+- Reduce `MAX_HISTORY_MESSAGES` to use fewer tokens per call
 
 ### Import errors
 
@@ -387,18 +453,39 @@ pip install -r requirements.txt
 
 ### Adding a New Tool
 
-1. Create tool function in appropriate module under `tools/`
-2. Define tool schema in `TOOLS` list in [bot.py](bot.py:165)
+1. Create tool function in appropriate module under `tools/`. Return a
+   `{"success": bool, ..., "error": str}` dict rather than raising, and add a
+   `format_*` helper that renders it to a model-facing string.
+2. Define tool schema in the `TOOLS` list in [bot.py](bot.py). Use Anthropic's
+   canonical shape (`name` / `description` / `input_schema`) — the OpenAI
+   provider translates `input_schema` to `parameters` for you.
 3. Add tool execution logic in `execute_tool()` function
 4. Update README with tool documentation
+
+### Running Tests
+
+```bash
+python -m pytest
+```
+
+The suite covers provider translation, message formatting, history trimming,
+persistence, rate limiting, the SSRF guard, and the full handler wiring with a
+faked LLM. No network or API keys required.
 
 ## Security Considerations
 
 - **Never commit `.env` file** - It contains sensitive API keys
-- Keep your `TELEGRAM_TOKEN` secret
-- The bot stores conversation history in memory (not persistent)
-- Consider rate limiting for production use
-- Review and sanitize user inputs if deploying publicly
+- Keep your `TELEGRAM_TOKEN` secret. It's redacted from log output, but treat
+  log files as sensitive anyway
+- **Set `ALLOWED_USERS` / `ALLOWED_GROUPS`.** Without them the bot answers
+  anyone who finds it, on your API budget
+- Conversation history is stored unencrypted in SQLite at `DB_PATH`
+- Per-user rate limiting is on by default (`RATE_LIMIT_PER_MINUTE=12`)
+- URL fetching refuses private, loopback, link-local, and reserved addresses,
+  and re-checks every redirect hop. This is best-effort: DNS rebinding between
+  the check and the request can still get through
+- Tool output is fed straight back to the model, so a fetched page can attempt
+  prompt injection. Don't give this bot tools with side effects
 
 ## License
 

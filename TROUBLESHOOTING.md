@@ -145,12 +145,22 @@ MAX_HISTORY_MESSAGES=10
 
 ### Web search not working
 
-**DuckDuckGo errors:**
+**`202 Ratelimit` from DuckDuckGo:**
+
+DuckDuckGo support is unauthenticated scraping and is currently rate-limited on
+every backend. Upgrading the package will not fix it. Switch engines:
+
 ```bash
-# Make sure package is installed
-source telegram-llm-env/bin/activate
-pip install duckduckgo-search --upgrade
+# .env
+SEARCH_ENGINE=tavily
+TAVILY_API_KEY=your_key
 ```
+
+**The model calls a tool with no arguments / ignores the tools:**
+
+Check that `ENABLE_TOOLS` is not set to `false`, and that your provider actually
+supports function calling. Some OpenAI-compatible endpoints accept the `tools`
+parameter and silently ignore it.
 
 **Brave/Tavily errors:**
 ```bash
@@ -191,9 +201,17 @@ SEARCH_ENGINE=brave
 # Install Playwright (optional)
 pip install playwright
 playwright install
-
-# Bot will auto-use Playwright for JS sites
 ```
+
+Playwright is **not** used automatically. `fetch_url()` takes a
+`use_playwright=True` flag, but nothing in `bot.py` passes it — you'd need to
+wire that up yourself.
+
+**"Refusing to fetch this URL":**
+
+The fetch tool blocks URLs resolving to private, loopback, link-local, or
+reserved addresses, since the URL comes from whoever is talking to the bot.
+This is intentional. Redirects are validated per hop too.
 
 **Blocked by site:**
 - Some sites block bots
@@ -257,7 +275,7 @@ MAX_HISTORY_MESSAGES=10
 ```bash
 # Use faster model
 # For Anthropic:
-LLM_MODEL=claude-3-haiku-20240307
+LLM_MODEL=claude-haiku-4-5-20251001
 
 # For OpenAI:
 LLM_MODEL=gpt-4o-mini
@@ -273,7 +291,7 @@ LLM_MODEL=gpt-4o-mini
 **Solutions:**
 ```bash
 # 1. Use cheaper models
-LLM_MODEL=claude-3-haiku-20240307  # Anthropic
+LLM_MODEL=claude-haiku-4-5-20251001  # Anthropic
 LLM_MODEL=gpt-4o-mini              # OpenAI
 
 # 2. Reduce context size
@@ -314,13 +332,17 @@ LLM_MODEL=meta-llama/Meta-Llama-3.1-70B-Instruct
 
 ### Enable verbose logging
 
-Edit [bot.py](bot.py:37):
+Edit the `logging.basicConfig` call in [bot.py](bot.py):
 ```python
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     level=logging.DEBUG  # Change from INFO to DEBUG
 )
 ```
+
+Note that `httpx` is pinned to WARNING just below that call — it logged the bot
+token in every request URL. Re-enabling it at INFO will put the token back in
+your logs.
 
 ### Test LLM connection separately
 
@@ -379,8 +401,9 @@ print(result)
 - Ignore, not an error
 
 ### "Message is too long"
-- Response exceeds Telegram's 4096 character limit
-- Bot should handle this, if not, report as bug
+- Responses over Telegram's 4096-character limit are split automatically on
+  line boundaries, with code fences closed and reopened across the split.
+- If you still see this, it's a bug in `formatting.split_message()`.
 
 ### "Bad Request: wrong file identifier/http url specified"
 - Issue with media handling
@@ -409,8 +432,9 @@ When asking for help, include:
 2. Your configuration (hide API keys!):
    ```
    LLM_PROVIDER=anthropic
-   LLM_MODEL=claude-3-5-sonnet-20241022
-   SEARCH_ENGINE=duckduckgo
+   LLM_MODEL=claude-sonnet-5
+   SEARCH_ENGINE=tavily
+   ENABLE_TOOLS=true
    ```
 3. What you were trying to do
 4. What you've already tried
