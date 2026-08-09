@@ -4,7 +4,12 @@ Concrete implementations of LLM providers.
 This module contains implementations for:
 - Anthropic (Claude)
 - OpenAI (GPT models)
-- OpenAI-compatible APIs (Nebius, SambaNova, Together, etc.)
+- OpenAI-compatible APIs (Nebius, SambaNova, Together, DeepSeek, Groq, etc.)
+
+Tool definitions are written once in Anthropic's canonical shape
+(`name` / `description` / `input_schema`) and each provider translates them
+into its own wire format. The same applies to tool call/result plumbing:
+`bot.py` only ever handles `Message` and `ToolCall`, never provider JSON.
 """
 
 import json
@@ -16,10 +21,149 @@ from llm.base import BaseLLM, Message, LLMResponse, ToolCall
 logger = logging.getLogger(__name__)
 
 
+def _parse_arguments(raw: str) -> Dict[str, Any]:
+    """
+    Parse a JSON tool-argument blob emitted by a model.
+
+    Models occasionally emit malformed JSON. Returning {} lets the tool layer
+    report a useful "missing argument" error instead of crashing the handler.
+    """
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as e:
+        logger.warning(f"Could not parse tool arguments {raw!r}: {e}")
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# OpenAI translation
+# ---------------------------------------------------------------------------
+
+def _to_openai_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Convert canonical tool definitions to OpenAI's function-calling format.
+
+    OpenAI's FunctionDefinition takes the JSON Schema under `parameters`.
+    Anthropic calls the same field `input_schema`. Passing `input_schema`
+    through unchanged means OpenAI sees no parameters at all and the model
+    calls the tool with `{}` -- which is exactly what used to happen here.
+    """
+    converted = []
+    for tool in tools:
+        function: Dict[str, Any] = {"name": tool["name"]}
+        if tool.get("description"):
+            function["description"] = tool["description"]
+        schema = tool.get("input_schema") or tool.get("parameters")
+        if schema is not None:
+            function["parameters"] = schema
+        converted.append({"type": "function", "function": function})
+    return converted
+
+
+def _to_openai_messages(messages: List[Message]) -> List[Dict[str, Any]]:
+    """Convert Messages to OpenAI chat format, preserving tool call linkage."""
+    converted: List[Dict[str, Any]] = []
+
+    for msg in messages:
+        if msg.role == "tool":
+            converted.append({
+                "role": "tool",
+                "tool_call_id": msg.tool_call_id,
+                "content": msg.content,
+            })
+        elif msg.role == "assistant" and msg.tool_calls:
+            converted.append({
+                "role": "assistant",
+                # OpenAI requires content to be null, not "", alongside tool_calls
+                "content": msg.content or None,
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments),
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ],
+            })
+        else:
+            converted.append({"role": msg.role, "content": msg.content})
+
+    return converted
+
+
+# ---------------------------------------------------------------------------
+# Anthropic translation
+# ---------------------------------------------------------------------------
+
+def _to_anthropic_messages(messages: List[Message]) -> List[Dict[str, Any]]:
+    """
+    Convert Messages to Anthropic's content-block format.
+
+    Two Anthropic-specific constraints are handled here:
+      - tool results are `tool_result` blocks on a *user* message, not a role
+        of their own;
+      - roles must strictly alternate, so consecutive same-role messages are
+        merged into one (several tool results after a multi-tool turn collapse
+        into a single user message, as the API expects).
+    """
+    pairs: List[tuple] = []  # (role, [blocks])
+
+    for msg in messages:
+        if msg.role == "system":
+            continue
+
+        if msg.role == "tool":
+            role = "user"
+            blocks = [{
+                "type": "tool_result",
+                "tool_use_id": msg.tool_call_id,
+                "content": msg.content,
+            }]
+        elif msg.role == "assistant" and msg.tool_calls:
+            role = "assistant"
+            blocks = []
+            if msg.content:  # Anthropic rejects empty text blocks
+                blocks.append({"type": "text", "text": msg.content})
+            blocks.extend(
+                {
+                    "type": "tool_use",
+                    "id": tc.id,
+                    "name": tc.name,
+                    "input": tc.arguments,
+                }
+                for tc in msg.tool_calls
+            )
+        else:
+            if not msg.content:
+                continue
+            role = msg.role
+            blocks = [{"type": "text", "text": msg.content}]
+
+        if not blocks:
+            continue
+
+        if pairs and pairs[-1][0] == role:
+            pairs[-1][1].extend(blocks)
+        else:
+            pairs.append((role, blocks))
+
+    return [{"role": role, "content": blocks} for role, blocks in pairs]
+
+
+# ---------------------------------------------------------------------------
+# Providers
+# ---------------------------------------------------------------------------
+
 class AnthropicLLM(BaseLLM):
     """Anthropic Claude implementation."""
 
-    def __init__(self, api_key: str, model: str = "claude-3-5-sonnet-20241022", **kwargs):
+    def __init__(self, api_key: str, model: str = "claude-sonnet-5", **kwargs):
         super().__init__(api_key, model, **kwargs)
         try:
             import anthropic
@@ -39,32 +183,25 @@ class AnthropicLLM(BaseLLM):
         **kwargs
     ) -> LLMResponse:
         """Generate response using Anthropic API."""
-        # Convert messages to Anthropic format
-        # Anthropic requires system messages to be passed separately
+        # Anthropic takes system prompts as a top-level param, not as messages
         system_messages = [msg.content for msg in messages if msg.role == "system"]
-        conversation_messages = [
-            {"role": msg.role, "content": msg.content}
-            for msg in messages
-            if msg.role != "system"
-        ]
 
         api_params = {
             "model": self.model,
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "messages": conversation_messages,
+            "messages": _to_anthropic_messages(messages),
         }
 
         if system_messages:
             api_params["system"] = "\n\n".join(system_messages)
 
         if tools:
-            api_params["tools"] = tools
+            api_params["tools"] = tools  # already in Anthropic's canonical shape
 
         try:
             response = self.client.messages.create(**api_params)
 
-            # Extract content
             content = ""
             tool_calls = []
 
@@ -76,7 +213,7 @@ class AnthropicLLM(BaseLLM):
                         ToolCall(
                             id=block.id,
                             name=block.name,
-                            arguments=block.input
+                            arguments=block.input or {},
                         )
                     )
 
@@ -123,25 +260,15 @@ class OpenAILLM(BaseLLM):
         **kwargs
     ) -> LLMResponse:
         """Generate response using OpenAI API."""
-        # Convert messages to OpenAI format
-        openai_messages = [
-            {"role": msg.role, "content": msg.content}
-            for msg in messages
-        ]
-
         api_params = {
             "model": self.model,
-            "messages": openai_messages,
+            "messages": _to_openai_messages(messages),
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
 
         if tools:
-            # Convert tools to OpenAI function calling format
-            api_params["tools"] = [
-                {"type": "function", "function": tool}
-                for tool in tools
-            ]
+            api_params["tools"] = _to_openai_tools(tools)
 
         try:
             response = self.client.chat.completions.create(**api_params)
@@ -156,14 +283,14 @@ class OpenAILLM(BaseLLM):
                         ToolCall(
                             id=tc.id,
                             name=tc.function.name,
-                            arguments=json.loads(tc.function.arguments)
+                            arguments=_parse_arguments(tc.function.arguments),
                         )
                     )
 
             usage = {
                 "input_tokens": response.usage.prompt_tokens,
                 "output_tokens": response.usage.completion_tokens,
-            }
+            } if response.usage else None
 
             return LLMResponse(
                 content=content,
@@ -182,6 +309,7 @@ class OpenAICompatibleLLM(OpenAILLM):
     OpenAI-compatible API implementation.
 
     Works with providers that implement OpenAI's API format:
+    - DeepSeek
     - Nebius AI Studio
     - SambaNova
     - Together AI

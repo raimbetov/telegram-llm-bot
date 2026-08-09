@@ -7,13 +7,66 @@ This module provides functionality to:
 - Handle JavaScript-heavy sites with Playwright (optional)
 """
 
+import ipaddress
 import logging
+import socket
 import requests
-from typing import Dict, Any, Optional
-from urllib.parse import urlparse
+from typing import Dict, Any, Optional, Tuple
+from urllib.parse import urlparse, urljoin
 import re
 
 logger = logging.getLogger(__name__)
+
+# Follow redirects manually so every hop can be re-checked; a public URL that
+# 302s to 169.254.169.254 would otherwise sail straight past the guard.
+MAX_REDIRECTS = 5
+
+
+def _check_public_url(url: str) -> Tuple[bool, str]:
+    """
+    Reject URLs that resolve to anything other than a public address.
+
+    The fetch tool takes a URL chosen by whoever is talking to the bot, so
+    without this it doubles as a probe for loopback services, private subnets,
+    and cloud metadata endpoints.
+
+    Note this is best-effort: a hostname re-resolved between the check and the
+    request (DNS rebinding) can still slip through. Blocking that properly
+    means pinning the connection to the validated IP.
+
+    Returns:
+        (allowed, reason) -- reason is empty when allowed
+    """
+    parsed = urlparse(url)
+
+    if parsed.scheme not in ("http", "https"):
+        return False, f"only http and https URLs can be fetched (got {parsed.scheme or 'no scheme'})"
+
+    host = parsed.hostname
+    if not host:
+        return False, "URL has no host"
+
+    try:
+        addrinfo = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as e:
+        return False, f"could not resolve host: {e}"
+
+    for info in addrinfo:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            return False, f"host resolves to non-public address {ip}"
+
+    return True, ""
 
 
 def fetch_url(url: str, use_playwright: bool = False, timeout: int = 10) -> Dict[str, Any]:
@@ -43,6 +96,15 @@ def fetch_url(url: str, use_playwright: bool = False, timeout: int = 10) -> Dict
                 "error": "Invalid URL format"
             }
 
+        allowed, reason = _check_public_url(url)
+        if not allowed:
+            logger.warning(f"Blocked fetch of {url}: {reason}")
+            return {
+                "success": False,
+                "url": url,
+                "error": f"Refusing to fetch this URL: {reason}"
+            }
+
         if use_playwright:
             return _fetch_with_playwright(url, timeout)
         else:
@@ -68,7 +130,25 @@ def _fetch_with_requests(url: str, timeout: int) -> Dict[str, Any]:
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
     }
 
-    response = requests.get(url, headers=headers, timeout=timeout)
+    # Manual redirect handling: each hop is validated before it is requested.
+    current = url
+    for _ in range(MAX_REDIRECTS + 1):
+        response = requests.get(url=current, headers=headers, timeout=timeout, allow_redirects=False)
+
+        if response.status_code not in (301, 302, 303, 307, 308):
+            break
+
+        location = response.headers.get("Location")
+        if not location:
+            break
+
+        current = urljoin(current, location)
+        allowed, reason = _check_public_url(current)
+        if not allowed:
+            raise ValueError(f"Refusing to follow redirect to {current}: {reason}")
+    else:
+        raise ValueError(f"Too many redirects (>{MAX_REDIRECTS}) starting from {url}")
+
     response.raise_for_status()
 
     soup = BeautifulSoup(response.content, 'html.parser')
@@ -104,7 +184,7 @@ def _fetch_with_requests(url: str, timeout: int) -> Dict[str, Any]:
 
     return {
         "success": True,
-        "url": url,
+        "url": current,  # final URL after any redirects
         "title": title.strip(),
         "content": text,
     }

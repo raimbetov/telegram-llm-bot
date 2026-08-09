@@ -43,7 +43,15 @@ nano .env  # or use any text editor
 TELEGRAM_TOKEN=your_bot_token_from_botfather
 LLM_PROVIDER=anthropic
 LLM_API_KEY=your_anthropic_api_key
+
+# Needed for web search. Free key from https://tavily.com/
+SEARCH_ENGINE=tavily
+TAVILY_API_KEY=your_tavily_api_key
 ```
+
+The bot works without `TAVILY_API_KEY` — it just can't search the web. Don't
+fall back to `SEARCH_ENGINE=duckduckgo`; that path is hard rate-limited and
+returns `202 Ratelimit` on every request.
 
 **For Nebius** (free alternative):
 ```bash
@@ -67,7 +75,7 @@ python bot.py
 
 You should see:
 ```
-INFO - Initialized LLM provider: anthropic with model: claude-3-5-sonnet-20241022
+INFO - Initialized LLM provider: anthropic with model: claude-sonnet-5
 INFO - Starting bot...
 ```
 
@@ -102,22 +110,28 @@ Search for the latest news about AI
 - Make sure you mention the bot: `@yourbotname your message`
 - OR reply to one of the bot's messages
 
-### Rate limiting / Too many requests
-- Wait a few minutes
-- Reduce MAX_HISTORY_MESSAGES in `.env`
+### "You're sending messages faster than I can keep up"
+- That's the bot's own per-user limit, not the provider's
+- Adjust `RATE_LIMIT_PER_MINUTE` in `.env` (default 12; `0` disables it)
+
+### Rate limiting / Too many requests from the provider
+- The bot already retries 429s and 5xx with backoff (`LLM_MAX_RETRIES`)
+- If it persists, wait a few minutes or reduce `MAX_HISTORY_MESSAGES`
 
 ## Next Steps
 
 - Read the full [README.md](README.md) for advanced features
 - Try different LLM providers
-- Customize the system prompt in [bot.py](bot.py:309)
+- Customize the system prompt in [bot.py](bot.py) (search for "You are a helpful AI assistant")
 - Add the bot to group chats
-- Enable additional search engines (Brave, Tavily)
+- Run the tests: `python -m pytest`
 
 ## Commands
 
 - `/start` - Welcome message
+- `/help` - Same as `/start`
 - `/clear` - Clear conversation history
+- `/chatid` - Show chat and user IDs (whitelisted users only)
 
 ## Support
 

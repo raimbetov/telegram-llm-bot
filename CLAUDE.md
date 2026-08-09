@@ -1,0 +1,74 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Commands
+
+The virtual environment lives in the repo at `telegram-llm-env/` (gitignored). Always activate it first — `bot.py` imports the local `llm/` and `tools/` packages, so it must be run from the repo root.
+
+```bash
+source telegram-llm-env/bin/activate
+pip install -r requirements.txt
+
+python bot.py          # run the bot (long-polling, blocks)
+./run.sh               # same, but checks for .env first and activates the venv
+python -m pytest       # test suite: no network, no API keys needed
+python -m pytest tests/test_providers.py::TestOpenAIToolSchema -q   # single class
+python test_llm.py     # live smoke test: real API call using your .env config
+```
+
+`pytest` covers provider translation, formatting, history trimming, persistence, rate limiting, the SSRF guard, and the full handler wiring against a faked LLM. `test_llm.py` is different — a manual script with no assertions that makes a real billed API call. Use pytest for logic, `test_llm.py` for "are my credentials live".
+
+No linter or formatter is configured.
+
+Config comes entirely from `.env` (see `.env.example`); there is no config file or CLI flag. Changing providers is an env-only operation.
+
+## Architecture
+
+Single-process Telegram bot: `bot.py` (handlers + orchestration) over two swappable packages — `llm/` (provider abstraction) and `tools/` (capabilities) — plus `formatting.py` (outbound message rendering) and `storage.py` (SQLite history).
+
+`handle_message` does gatekeeping only: should-respond, access control, rate limit, then takes the per-chat lock and opens the typing indicator. All the actual work is in `run_turn`. Errors are caught at the `handle_message` level and rendered through `describe_error()`, which maps status codes to something a chat user can act on without echoing provider payloads.
+
+**Provider abstraction** (`llm/`). `BaseLLM` in [llm/base.py](llm/base.py) defines `generate(messages, tools, ...) -> LLMResponse` plus `supports_tool_calling()`. `get_llm_provider()` in [llm/providers.py](llm/providers.py) is the only construction path; `LLM_PROVIDER` selects `anthropic` / `openai` / `openai-compatible`. `OpenAICompatibleLLM` subclasses `OpenAILLM` and just adds a required `base_url` plus a configurable `supports_tools` — that's how Groq/Nebius/SambaNova/Together are supported without new code. Provider SDKs are imported lazily inside each `__init__`, so a missing SDK surfaces only at bot startup, not at import time. Adding a provider means: subclass `BaseLLM`, implement both abstract methods, add a branch to `get_llm_provider()`.
+
+Each provider normalizes its own wire format into the shared `Message`/`ToolCall`/`LLMResponse` dataclasses — notably, Anthropic's `system` messages are split out of the message list into the top-level `system` param, while OpenAI keeps them inline.
+
+**Tool calling.** On by default; set `ENABLE_TOOLS=false` to kill it without editing code. Tools are declared once in `TOOLS` ([bot.py](bot.py)) using Anthropic's canonical `name`/`description`/`input_schema` shape, and each provider translates:
+
+- `_to_openai_tools()` renames `input_schema` → `parameters`. This mattered: OpenAI's `FunctionDefinition` ignores `input_schema` and treats a function with no `parameters` as taking no arguments, so models called every tool with `{}`. Keep the canonical form Anthropic-shaped and translate at the provider boundary — don't "fix" it by rewriting `TOOLS`.
+- `_to_openai_messages()` / `_to_anthropic_messages()` carry the tool round-trip. `Message` has `tool_calls` (on assistant turns) and `tool_call_id` (on `role="tool"` turns); providers turn those into OpenAI `tool_calls` + `role: tool`, or Anthropic `tool_use` + `tool_result` blocks. `bot.py` never touches provider JSON.
+- The Anthropic converter also **merges consecutive same-role messages**, because that API requires strict alternation — two tool results from one multi-tool turn must land in a single user message.
+
+YouTube links are additionally resolved *eagerly* in `handle_message()`, outside the tool loop, to save a round-trip. The result is folded into the user's own turn rather than injected as a synthetic `assistant` message, which is what previously broke role alternation when one message held two links.
+
+The Anthropic conversion path is unit-tested for shape but has not been exercised against the live API — the configured provider is `openai-compatible`.
+
+**Conversation state.** A module-level `conversation_history: Dict[int, List[Message]]` keyed by Telegram `chat_id` — in-memory, per-process, lost on restart, shared by all users in a group. The system prompt is seeded lazily on the first message of an empty chat (and varies on whether tools are enabled), so `/clear` also resets it.
+
+`_trim_history()` enforces `MAX_HISTORY_MESSAGES` but **treats it as a soft limit**: a plain tail slice can cut between an assistant's `tool_calls` and the results answering them, which both providers reject. The window is advanced to start on a real `user` turn, and if the budget can't hold one complete turn the whole turn is kept and the budget is exceeded. Preserve that property when changing trimming — the deployed `MAX_HISTORY_MESSAGES=5` hits this path on every multi-tool exchange.
+
+**Access control.** Two env allowlists, gated on chat-ID sign: negative `chat_id` → checked against `ALLOWED_GROUPS`, positive → `user_id` checked against `ALLOWED_USERS`. If both lists are empty the bot is fully public. `/chatid` intentionally bypasses the group check (checking only `ALLOWED_USERS`) so an admin can discover a new group's ID before allowlisting it — preserve that asymmetry when touching it.
+
+**Response gating.** `should_respond()`: always in private chats; in groups only on `@botusername` mention or a reply to the bot. `extract_user_message()` then strips the mention and prepends `[Forwarded message]` / `[Replying to: ...]` markers so that context reaches the model as plain text.
+
+**Outbound rendering** ([formatting.py](formatting.py)). `send_reply()` splits at 3500 chars on line boundaries — closing and reopening code fences across a split — then converts each chunk to Telegram HTML and falls back to plain text on `BadRequest`. HTML rather than Markdown because we escape everything first and only emit the tags we generate; Telegram's Markdown parsers reject ordinary model output like an unmatched `*`.
+
+**Persistence** ([storage.py](storage.py)). SQLite, one row per message, rewritten wholesale per chat on each append (histories are tiny, and it keeps trimming logic in one place). `tool_calls` round-trip as JSON. `conversation_history` is now an in-memory cache in front of it, loaded lazily per chat — so it is a plain dict, not a `defaultdict`; use `get_history()`, never subscript it directly.
+
+## Constraints to keep in mind
+
+- Blocking SDK calls are offloaded with `asyncio.to_thread` (`generate_with_retry`, `execute_tool`, `get_video_info`). Anything new that does sync I/O in a handler must do the same or it stalls every chat.
+- **SQLite writes are the exception** — `add_to_history()` writes synchronously on the event loop. Fine for sub-millisecond local writes; revisit if the DB moves to a network filesystem.
+- Retries cover 408/429/5xx only, with exponential backoff. 4xx fails fast so a bad key surfaces immediately rather than after three sleeps.
+- Long-polling (`run_polling`) — no webhook. Only one instance may run against a given token; a second one causes Telegram `getUpdates` conflicts. Deployment (`Procfile`, `railway.json`) runs it as a Railway `worker`.
+- Scraped content is truncated defensively before hitting the model: 8000 chars for page text ([tools/web_tools.py](tools/web_tools.py)), 2000 for transcripts and 300 for video descriptions ([tools/youtube_tools.py](tools/youtube_tools.py)).
+- `tools/` functions never raise — they return `{"success": bool, ..., "error": str}` dicts, paired with `format_*` helpers that render them to model-facing strings. Keep new tools to that contract.
+- `fetch_url()` validates that a URL resolves to a public address, and re-validates every redirect hop, because the URL comes from whoever is talking to the bot. It's best-effort: DNS rebinding between check and request still gets through.
+- Allowlist parsing (`_parse_id_set`) skips malformed IDs with a logged error rather than raising. Fail-closed by design — a typo costs one chat its access, not the whole service.
+
+## Known-stale things
+
+- **`duckduckgo` search is dead.** Unauthenticated scraping, returns `202 Ratelimit` on all three backends (`api`/`html`/`lite`). `SEARCH_ENGINE` defaults to `tavily` for this reason; DDG is kept only as a fallback engine. Don't "restore" it as the default.
+- **`yt-dlp` goes stale fast.** When YouTube extraction starts failing (`Requested format is not available`), bump the pin first. `get_video_info()` falls back to transcript-only on *any* yt-dlp failure, not just `ImportError`.
+- **`youtube-transcript-api` is pinned to 1.x**, which is instance-based (`YouTubeTranscriptApi().fetch(...)` returning snippet objects). The 0.x `get_transcript()` classmethod and its dict rows are gone.
+- **Docs drift**: `README.md`, `QUICKSTART.md`, `DEPLOYMENT.md`, `TROUBLESHOOTING.md`, `PROJECT_STRUCTURE.md` predate all of the above and still describe DuckDuckGo defaults and Playwright auto-fallback (`fetch_url` is never called with `use_playwright=True`). Treat `bot.py` as the source of truth.
