@@ -1,5 +1,7 @@
 """History trimming, rate limiting, persistence, and the SSRF guard."""
 
+import socket
+import sqlite3
 import time
 
 import pytest
@@ -157,19 +159,58 @@ class TestHistoryStore:
         store.close()
 
 
+@pytest.fixture
+def fake_dns(monkeypatch):
+    """
+    Resolve hostnames from a table instead of the network.
+
+    These tests exercise the guard's IP classification, not DNS. Hitting the
+    real resolver made them fail on offline CI and gave wrong answers behind a
+    captive portal or a wildcard DNS provider.
+    """
+    table = {
+        "public.example": "93.184.216.34",
+        "localhost": "127.0.0.1",
+        "internal.example": "10.0.0.5",
+        "metadata.example": "169.254.169.254",
+        "rebind.example": "192.168.1.1",
+        "v6.example": "::1",
+    }
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host not in table:
+            raise socket.gaierror(-2, "Name or service not known")
+        ip = table[host]
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (ip, port or 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    return table
+
+
 class TestSSRFGuard:
     @pytest.mark.parametrize("url", [
-        "http://127.0.0.1/admin",
         "http://localhost:8080/",
-        "http://169.254.169.254/latest/meta-data/",  # cloud metadata
+        "http://metadata.example/latest/meta-data/",  # cloud metadata
+        "http://internal.example/",
+        "http://rebind.example/",
+        "http://v6.example/",
+    ])
+    def test_blocks_non_public_addresses(self, url, fake_dns):
+        allowed, reason = _check_public_url(url)
+        assert allowed is False
+        assert reason
+
+    @pytest.mark.parametrize("url", [
+        "http://127.0.0.1/admin",
+        "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.5/",
         "http://192.168.1.1/",
         "http://[::1]/",
     ])
-    def test_blocks_non_public_addresses(self, url):
-        allowed, reason = _check_public_url(url)
-        assert allowed is False
-        assert reason
+    def test_blocks_literal_ips(self, url):
+        """No fake_dns needed: getaddrinfo parses numeric addresses without a lookup."""
+        assert _check_public_url(url)[0] is False
 
     @pytest.mark.parametrize("url", [
         "file:///etc/passwd",
@@ -177,11 +218,12 @@ class TestSSRFGuard:
         "ftp://example.com/",
     ])
     def test_blocks_non_http_schemes(self, url):
+        """Scheme is rejected before any resolution, so no DNS is involved."""
         assert _check_public_url(url)[0] is False
 
-    def test_blocks_unresolvable_host(self):
-        assert _check_public_url("http://nx.invalid./")[0] is False
+    def test_blocks_unresolvable_host(self, fake_dns):
+        assert _check_public_url("http://nope.example/")[0] is False
 
-    def test_allows_public_host(self):
-        allowed, reason = _check_public_url("https://example.com")
+    def test_allows_public_host(self, fake_dns):
+        allowed, reason = _check_public_url("https://public.example")
         assert allowed is True, reason

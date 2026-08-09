@@ -66,12 +66,16 @@ def make_context():
 def wired(tmp_path, monkeypatch):
     """A bot module with fresh storage, no allowlist, and no rate limit."""
     monkeypatch.setattr(bot, "store", HistoryStore(str(tmp_path / "t.db")))
-    monkeypatch.setattr(bot, "conversation_history", {})
+    monkeypatch.setattr(bot, "conversation_history", bot.OrderedDict())
     monkeypatch.setattr(bot, "_chat_locks", bot.defaultdict(asyncio.Lock))
     monkeypatch.setattr(bot, "ALLOWED_USERS", set())
     monkeypatch.setattr(bot, "ALLOWED_GROUPS", set())
     monkeypatch.setattr(bot, "RATE_LIMIT_PER_MINUTE", 0)
     monkeypatch.setattr(bot, "MAX_HISTORY_MESSAGES", 20)
+    # Rate-limiter state is module-global; leaving it dirty makes any test with
+    # a nonzero limit depend on execution order.
+    bot._user_requests.clear()
+    bot._rate_limit_warned.clear()
     yield
     bot.store.close()
 
@@ -252,6 +256,106 @@ async def test_group_message_without_mention_is_ignored(wired, monkeypatch):
 
     assert update.message.sent == []
     assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_commands_respect_the_allowlist(wired, monkeypatch):
+    """Commands used to bypass access control entirely."""
+    monkeypatch.setattr(bot, "ALLOWED_USERS", {42})
+    context = make_context()
+
+    stranger = make_update("/start", user_id=999)
+    await bot.start_command(stranger, context)
+    assert stranger.message.sent == []
+
+    allowed = make_update("/start", user_id=42)
+    await bot.start_command(allowed, context)
+    assert allowed.message.sent and "AI assistant" in allowed.message.sent[0]
+
+
+@pytest.mark.asyncio
+async def test_clear_refused_for_unauthorized_user(wired, monkeypatch):
+    """/clear now destroys persisted history, so it must be gated."""
+    monkeypatch.setattr(bot, "llm", FakeLLM([LLMResponse(content="hi")]))
+    await bot.handle_message(make_update("hello", user_id=42), make_context())
+    assert len(bot.get_history(1)) == 3
+
+    monkeypatch.setattr(bot, "ALLOWED_USERS", {42})
+    stranger = make_update("/clear", user_id=999)
+    await bot.clear_command(stranger, make_context())
+
+    assert stranger.message.sent == []
+    bot.conversation_history.clear()
+    assert len(bot.get_history(1)) == 3, "history must survive an unauthorized /clear"
+
+
+@pytest.mark.asyncio
+async def test_clear_waits_for_an_in_flight_turn(wired, monkeypatch):
+    """Without the lock, /clear mid-tool-loop orphans a tool result and wedges
+    the chat with a provider 400 on the next request."""
+    tc = ToolCall(id="c1", name="search_web", arguments={"query": "x"})
+    monkeypatch.setattr(bot, "llm", FakeLLM([
+        LLMResponse(content="", tool_calls=[tc]),
+        LLMResponse(content="done"),
+    ]))
+
+    async def slow_tool(name, args):
+        await asyncio.sleep(0.05)
+        return "result"
+
+    monkeypatch.setattr(bot, "execute_tool", lambda name, args: "result")
+    context = make_context()
+
+    turn = asyncio.create_task(bot.handle_message(make_update("go"), context))
+    await asyncio.sleep(0.01)  # let the turn take the lock
+    clear = asyncio.create_task(bot.clear_command(make_update("/clear"), context))
+    await asyncio.gather(turn, clear)
+
+    # The clear must land either wholly before or wholly after the turn, never
+    # between an assistant's tool_calls and its result.
+    history = bot.get_history(1)
+    callers = {t.id for m in history if m.tool_calls for t in m.tool_calls}
+    results = {m.tool_call_id for m in history if m.role == "tool"}
+    assert results <= callers
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_warns_once_not_per_message(wired, monkeypatch):
+    """108 refusals to 120 spam messages would trip Telegram's own send limits."""
+    monkeypatch.setattr(bot, "RATE_LIMIT_PER_MINUTE", 1)
+    monkeypatch.setattr(bot, "llm", FakeLLM([LLMResponse(content="ok")] * 30))
+    context = make_context()
+
+    sent = []
+    for _ in range(20):
+        update = make_update("spam")
+        await bot.handle_message(update, context)
+        sent.extend(update.message.sent)
+
+    warnings = [m for m in sent if "faster than I can keep up" in m]
+    assert len(warnings) == 1, f"expected one warning, got {len(warnings)}"
+
+
+@pytest.mark.asyncio
+async def test_youtube_links_capped_and_deduped(wired, monkeypatch):
+    monkeypatch.setattr(bot, "MAX_YOUTUBE_LINKS", 2)
+    monkeypatch.setattr(bot, "llm", FakeLLM([LLMResponse(content="ok")]))
+
+    looked_up = []
+
+    def fake_info(url):
+        looked_up.append(url)
+        return {"success": True, "video_id": "x", "title": "T", "transcript": None}
+
+    monkeypatch.setattr(bot, "get_video_info", fake_info)
+
+    ids = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"]
+    text = " ".join(f"https://youtu.be/{i}" for i in ids + [ids[0]] * 3)
+    await bot.handle_message(make_update(text), make_context())
+
+    assert len(looked_up) == 2, looked_up
+    assert len(set(looked_up)) == 2, "duplicates must be collapsed"
+    assert "were not fetched" in bot.get_history(1)[1].content
 
 
 @pytest.mark.asyncio

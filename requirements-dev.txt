@@ -1,0 +1,5 @@
+# Test dependencies. The suite needs pytest-asyncio because pytest.ini sets
+# asyncio_mode = auto; plain pytest collects zero async tests.
+-r requirements.txt
+pytest==8.4.2
+pytest-asyncio==1.3.0

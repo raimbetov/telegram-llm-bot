@@ -54,13 +54,24 @@ class HistoryStore:
         logger.info(f"History store ready at {path}")
 
     def load(self, chat_id: int) -> List[Message]:
-        """Load a chat's persisted history, oldest first."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT role, content, tool_calls, tool_call_id, name "
-                "FROM messages WHERE chat_id = ? ORDER BY seq",
-                (chat_id,),
-            ).fetchall()
+        """
+        Load a chat's persisted history, oldest first.
+
+        Returns an empty list if the database can't be read. History is a
+        convenience, not correctness -- a corrupt file or a volume that vanished
+        after a redeploy should cost the chat its backlog, not fail every
+        message in it forever.
+        """
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT role, content, tool_calls, tool_call_id, name "
+                    "FROM messages WHERE chat_id = ? ORDER BY seq",
+                    (chat_id,),
+                ).fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Could not load history for chat {chat_id}: {e}")
+            return []
 
         messages = []
         for role, content, tool_calls, tool_call_id, name in rows:

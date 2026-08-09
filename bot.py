@@ -11,12 +11,12 @@ A Telegram bot that uses LLMs to respond to messages with support for:
 import asyncio
 import os
 import logging
-import json
 import re
 import time
+import traceback
 from contextlib import asynccontextmanager, suppress
 from typing import Dict, List, Optional
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 
 from telegram import Update, BotCommand
 from telegram.ext import (
@@ -31,7 +31,7 @@ from telegram.error import BadRequest
 
 from dotenv import load_dotenv
 
-from formatting import markdown_to_html, split_message
+from formatting import markdown_to_html, split_for_send
 from storage import HistoryStore
 from llm import get_llm_provider, Message, BaseLLM
 from tools import (
@@ -54,11 +54,8 @@ LLM_API_KEY = os.getenv("LLM_API_KEY")
 LLM_MODEL = os.getenv("LLM_MODEL")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL")
 SEARCH_ENGINE = os.getenv("SEARCH_ENGINE", "tavily").lower()
-MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))
 ENABLE_TOOLS = os.getenv("ENABLE_TOOLS", "true").strip().lower() not in ("false", "0", "no")
 DB_PATH = os.getenv("DB_PATH", "history.db")
-RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "12"))
-LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "3"))
 
 
 class _RedactTokenFilter(logging.Filter):
@@ -71,14 +68,30 @@ class _RedactTokenFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if TELEGRAM_TOKEN:
-            try:
-                rendered = record.getMessage()
-            except Exception:
-                return True
-            if TELEGRAM_TOKEN in rendered:
-                record.msg = rendered.replace(TELEGRAM_TOKEN, "<TELEGRAM_TOKEN>")
-                record.args = ()
+        if not TELEGRAM_TOKEN:
+            return True
+
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            return True
+
+        if TELEGRAM_TOKEN in rendered:
+            record.msg = rendered.replace(TELEGRAM_TOKEN, "<TELEGRAM_TOKEN>")
+            record.args = ()
+
+        # The formatter renders record.exc_info independently of record.msg, so
+        # scrubbing the message alone still leaks the token through any
+        # traceback -- and handle_message and error_handler both log with
+        # exc_info. Pre-render the traceback here and scrub that text; setting
+        # exc_text makes the formatter reuse it instead of re-rendering.
+        if record.exc_info:
+            if record.exc_text is None:
+                record.exc_text = "".join(
+                    traceback.format_exception(*record.exc_info)
+                ).rstrip("\n")
+            record.exc_text = record.exc_text.replace(TELEGRAM_TOKEN, "<TELEGRAM_TOKEN>")
+
         return True
 
 
@@ -93,6 +106,40 @@ for _handler in logging.getLogger().handlers:
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+def _parse_int(var_name: str, default: int, minimum: Optional[int] = None) -> int:
+    """
+    Parse a numeric setting, falling back to the default on anything malformed.
+
+    Same fail-soft principle as _parse_id_set: a stray character in one env var
+    shouldn't crash the process at import, before logging is useful and before
+    the token check runs.
+
+    Args:
+        var_name: Environment variable to read
+        default: Value to use when unset or unparseable
+        minimum: Optional floor; values below it are raised to it
+
+    Returns:
+        The parsed integer
+    """
+    raw = os.getenv(var_name)
+    if raw is None or not raw.strip():
+        return default
+
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.error(
+            f"{var_name}={raw!r} is not a whole number -- falling back to {default}"
+        )
+        return default
+
+    if minimum is not None and value < minimum:
+        logger.warning(f"{var_name}={value} is below the minimum {minimum} -- using {minimum}")
+        return minimum
+    return value
+
 
 def _parse_id_set(var_name: str) -> set:
     """
@@ -123,13 +170,25 @@ def _parse_id_set(var_name: str) -> set:
     return ids
 
 
+# Numeric settings, parsed after the logger exists so failures are reportable.
+MAX_HISTORY_MESSAGES = _parse_int("MAX_HISTORY_MESSAGES", 20, minimum=1)
+RATE_LIMIT_PER_MINUTE = _parse_int("RATE_LIMIT_PER_MINUTE", 12, minimum=0)
+LLM_MAX_RETRIES = _parse_int("LLM_MAX_RETRIES", 3, minimum=1)
+MAX_CONCURRENT_UPDATES = _parse_int("MAX_CONCURRENT_UPDATES", 16, minimum=1)
+MAX_YOUTUBE_LINKS = _parse_int("MAX_YOUTUBE_LINKS", 3, minimum=1)
+# Chats held in the in-memory cache. Beyond this the oldest are dropped; they
+# reload from SQLite on next use, so eviction costs a read, never data.
+MAX_CACHED_CHATS = _parse_int("MAX_CACHED_CHATS", 500, minimum=1)
+
 # Access control
 ALLOWED_USERS = _parse_id_set("ALLOWED_USERS")
 ALLOWED_GROUPS = _parse_id_set("ALLOWED_GROUPS")
 
 # In-memory working set, backed by `store`. Populated lazily per chat.
+# Ordered so the least recently used chat can be evicted; it is a cache, so a
+# dropped entry just reloads from SQLite.
 # Structure: {chat_id: [Message, Message, ...]}
-conversation_history: Dict[int, List[Message]] = {}
+conversation_history: "OrderedDict[int, List[Message]]" = OrderedDict()
 
 # Serialises turns within a chat. Without this, two messages arriving together
 # interleave their appends and corrupt the tool call/result ordering.
@@ -137,6 +196,9 @@ _chat_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # Sliding window of request timestamps per user, for rate limiting.
 _user_requests: Dict[int, List[float]] = defaultdict(list)
+
+# Last time each user was told they were rate limited, so we warn once a window.
+_rate_limit_warned: Dict[int, float] = {}
 
 # Initialize LLM provider
 llm: BaseLLM = None
@@ -330,7 +392,32 @@ def get_history(chat_id: int) -> List[Message]:
     """
     if chat_id not in conversation_history:
         conversation_history[chat_id] = store.load(chat_id) if store else []
+        _evict_stale_state()
+    conversation_history.move_to_end(chat_id)
     return conversation_history[chat_id]
+
+
+def _evict_stale_state():
+    """
+    Bound the per-chat and per-user dictionaries.
+
+    All three grow one entry per distinct chat or user and nothing ever removed
+    them, so a long-lived deployment leaked memory indefinitely.
+    """
+    while len(conversation_history) > MAX_CACHED_CHATS:
+        evicted, _ = conversation_history.popitem(last=False)
+        logger.debug(f"Evicted chat {evicted} from the history cache")
+
+    # Users whose rate-limit window has fully drained.
+    for user_id in [uid for uid, hits in _user_requests.items() if not hits]:
+        del _user_requests[user_id]
+
+    # Locks nobody holds or is waiting on. Safe because acquiring one is a
+    # dict lookup immediately followed by `async with`, with no await between,
+    # so no coroutine can be holding a reference to an unlocked lock here.
+    for chat_id in [cid for cid, lock in _chat_locks.items() if not lock.locked()]:
+        if chat_id not in conversation_history:
+            del _chat_locks[chat_id]
 
 
 def add_to_history(chat_id: int, message: Message):
@@ -372,6 +459,37 @@ def is_rate_limited(user_id: int) -> bool:
     return False
 
 
+def should_warn_rate_limit(user_id: int) -> bool:
+    """
+    Whether to tell this user they're rate limited, at most once per window.
+
+    Replying to every refused message turns inbound spam into outbound spam:
+    120 messages a minute at a limit of 12 means 108 replies, which blows past
+    Telegram's own per-chat send limits and can get the bot restricted.
+    """
+    now = time.monotonic()
+    last_warned = _rate_limit_warned.get(user_id)
+    if last_warned is not None and now - last_warned < 60:
+        return False
+    _rate_limit_warned[user_id] = now
+    return True
+
+
+def is_authorized(chat_id: int, user_id: int) -> bool:
+    """
+    Whether this chat/user may use the bot.
+
+    Gated on the chat ID's sign: negative IDs are groups and check
+    ALLOWED_GROUPS, positive IDs are DMs and check ALLOWED_USERS. Both lists
+    empty means the bot is public.
+    """
+    if not (ALLOWED_USERS or ALLOWED_GROUPS):
+        return True
+    if chat_id < 0:
+        return chat_id in ALLOWED_GROUPS
+    return user_id in ALLOWED_USERS
+
+
 @asynccontextmanager
 async def typing_action(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     """
@@ -397,14 +515,47 @@ async def typing_action(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             await task
 
 
-def _is_retryable(exc: Exception) -> bool:
-    """Whether an LLM call failure is worth retrying (429s and 5xx, not 4xx)."""
+# Provider SDKs raise their own connection/timeout types, none of which subclass
+# the builtin ConnectionError or TimeoutError. Matching on class name across the
+# MRO covers openai and anthropic (both expose APIConnectionError /
+# APITimeoutError) as well as the httpx errors underneath them, without
+# importing SDKs that may not be installed.
+_CONNECTION_ERROR_NAMES = frozenset({
+    "APIConnectionError",
+    "APITimeoutError",
+    "APIConnectionTimeoutError",
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "TimeoutException",
+    "RemoteProtocolError",
+    "ReadError",
+})
+
+
+def _status_code(exc: Exception) -> Optional[int]:
+    """Pull an HTTP status off an SDK exception, if it carries one."""
     status = getattr(exc, "status_code", None)
     if status is None:
         status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _is_connection_error(exc: Exception) -> bool:
+    """Whether an exception represents a transport failure rather than a reply."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    return any(cls.__name__ in _CONNECTION_ERROR_NAMES for cls in type(exc).__mro__)
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """Whether an LLM call failure is worth retrying (429s and 5xx, not 4xx)."""
+    status = _status_code(exc)
     if status is not None:
-        return status == 408 or status == 429 or status >= 500
-    return isinstance(exc, (TimeoutError, ConnectionError))
+        return status in (408, 429) or status >= 500
+    return _is_connection_error(exc)
 
 
 async def generate_with_retry(messages: List[Message], tools: Optional[List[Dict]]):
@@ -414,8 +565,12 @@ async def generate_with_retry(messages: List[Message], tools: Optional[List[Dict
     The provider SDKs are synchronous, so a bare call blocks every other chat
     for the duration of the request.
     """
+    # Clamp: LLM_MAX_RETRIES=0 reads as "don't retry", but an empty range would
+    # skip the call entirely and return None, which blows up on response.tool_calls.
+    attempts = max(1, LLM_MAX_RETRIES)
+
     delay = 1.0
-    for attempt in range(1, LLM_MAX_RETRIES + 1):
+    for attempt in range(1, attempts + 1):
         try:
             return await asyncio.to_thread(
                 llm.generate,
@@ -425,14 +580,18 @@ async def generate_with_retry(messages: List[Message], tools: Optional[List[Dict
                 temperature=0.7,
             )
         except Exception as e:
-            if attempt == LLM_MAX_RETRIES or not _is_retryable(e):
+            if attempt >= attempts or not _is_retryable(e):
                 raise
             logger.warning(
                 f"LLM call failed ({type(e).__name__}: {e}); "
-                f"retry {attempt}/{LLM_MAX_RETRIES - 1} in {delay:.0f}s"
+                f"retry {attempt}/{attempts - 1} in {delay:.0f}s"
             )
             await asyncio.sleep(delay)
             delay *= 2
+
+    # Unreachable: the loop either returns or raises. Here so a future edit that
+    # changes the range can't silently reintroduce the None return.
+    raise RuntimeError("generate_with_retry exhausted its loop without returning")
 
 
 def describe_error(exc: Exception) -> str:
@@ -442,17 +601,15 @@ def describe_error(exc: Exception) -> str:
     Deliberately coarse: enough to tell "my key is wrong" from "try again in a
     minute", without echoing provider payloads that may contain credentials.
     """
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(getattr(exc, "response", None), "status_code", None)
+    status = _status_code(exc)
 
-    if status == 401 or status == 403:
+    if status in (401, 403):
         return "the model API rejected my credentials. The bot owner needs to check the API key."
     if status == 429:
         return "I'm being rate limited by the model API. Please try again shortly."
     if status is not None and status >= 500:
         return "the model API is having trouble right now. Please try again shortly."
-    if isinstance(exc, (TimeoutError, ConnectionError)):
+    if _is_connection_error(exc):
         return "I couldn't reach the model API. Please try again shortly."
     return f"something went wrong ({type(exc).__name__}). The bot owner can check the logs."
 
@@ -465,7 +622,7 @@ async def send_reply(message, text: str):
     conversion but still trips Telegram's HTML parser -- better a plain message
     than no message.
     """
-    for chunk in split_message(text):
+    for chunk in split_for_send(text):
         try:
             await message.reply_text(markdown_to_html(chunk), parse_mode=ParseMode.HTML)
         except BadRequest as e:
@@ -559,18 +716,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id = update.message.chat_id
         user_id = update.effective_user.id
 
-        # Access control check
-        if ALLOWED_USERS or ALLOWED_GROUPS:
-            # If chat is a group, check against ALLOWED_GROUPS
-            if chat_id < 0:  # Negative IDs are groups/channels
-                if chat_id not in ALLOWED_GROUPS:
-                    logger.warning(f"Unauthorized group access attempt: {chat_id}")
-                    return
-            # If chat is a direct message, check against ALLOWED_USERS
-            else:
-                if user_id not in ALLOWED_USERS:
-                    logger.warning(f"Unauthorized user access attempt: {user_id}")
-                    return
+        if not is_authorized(chat_id, user_id):
+            logger.warning(f"Unauthorized access attempt: chat={chat_id} user={user_id}")
+            return
 
         user_message = extract_user_message(update, context)
 
@@ -579,10 +727,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if is_rate_limited(user_id):
             logger.warning(f"Rate limited user {user_id}")
-            await update.message.reply_text(
-                f"You're sending messages faster than I can keep up "
-                f"(limit is {RATE_LIMIT_PER_MINUTE}/minute). Give me a moment."
-            )
+            # Warn once per window; see should_warn_rate_limit.
+            if should_warn_rate_limit(user_id):
+                await update.message.reply_text(
+                    f"You're sending messages faster than I can keep up "
+                    f"(limit is {RATE_LIMIT_PER_MINUTE}/minute). Give me a moment."
+                )
             return
 
         logger.info(f"Chat {chat_id}: User message: {user_message[:100]}...")
@@ -645,11 +795,36 @@ async def run_turn(
     # rather than injected as a synthetic assistant message: two links in
     # one message used to produce two consecutive assistant turns, which
     # Anthropic rejects.
-    youtube_urls = [url for url in extract_urls(user_message) if is_youtube_url(url)]
+    # Deduplicated and capped: one message can carry arbitrarily many links, and
+    # each lookup is a yt-dlp extraction plus a transcript fetch taking seconds,
+    # run while holding this chat's lock. Unbounded, a single paste stalls the
+    # chat for minutes and balloons the prompt by ~2.3 KB per link, forever,
+    # since the turn is persisted and replayed until trimmed.
+    youtube_urls = list(dict.fromkeys(
+        url for url in extract_urls(user_message) if is_youtube_url(url)
+    ))
+    skipped = len(youtube_urls) - MAX_YOUTUBE_LINKS
+    youtube_urls = youtube_urls[:MAX_YOUTUBE_LINKS]
+
     turn_parts = [user_message]
-    for yt_url in youtube_urls:
-        info = await asyncio.to_thread(get_video_info, yt_url)
-        turn_parts.append(f"[YouTube video info]\n{format_video_info(info)}")
+    if youtube_urls:
+        # Independent lookups, so fetch them concurrently rather than serially.
+        infos = await asyncio.gather(
+            *(asyncio.to_thread(get_video_info, url) for url in youtube_urls),
+            return_exceptions=True,
+        )
+        for yt_url, info in zip(youtube_urls, infos):
+            if isinstance(info, Exception):
+                logger.warning(f"YouTube lookup failed for {yt_url}: {info}")
+                continue
+            turn_parts.append(f"[YouTube video info]\n{format_video_info(info)}")
+
+    if skipped > 0:
+        logger.info(f"Chat {chat_id}: skipped {skipped} YouTube link(s) over the cap")
+        turn_parts.append(
+            f"[{skipped} further YouTube link(s) in this message were not fetched; "
+            f"ask about them one at a time.]"
+        )
 
     add_to_history(chat_id, Message(role="user", content="\n\n".join(turn_parts)))
 
@@ -750,22 +925,57 @@ _HELP_TEXT = (
 )
 
 
+def _command_allowed(update: Update) -> bool:
+    """
+    Access control and rate limiting for command handlers.
+
+    Commands used to bypass both, so with an allowlist configured a stranger
+    could still get /start's capability blurb and, worse, run /clear -- which
+    now destroys persisted history rather than a throwaway memory buffer.
+    """
+    chat_id = update.message.chat_id
+    user_id = update.effective_user.id
+
+    if not is_authorized(chat_id, user_id):
+        logger.warning(f"Unauthorized command: chat={chat_id} user={user_id}")
+        return False
+    if is_rate_limited(user_id):
+        logger.warning(f"Rate limited command from user {user_id}")
+        return False
+    return True
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /start command."""
+    if not _command_allowed(update):
+        return
     await update.message.reply_text(_HELP_TEXT)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /help command."""
+    if not _command_allowed(update):
+        return
     await update.message.reply_text(_HELP_TEXT)
 
 
 async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /clear command to clear conversation history."""
+    if not _command_allowed(update):
+        return
+
     chat_id = update.message.chat_id
-    conversation_history.pop(chat_id, None)
-    if store:
-        store.clear(chat_id)
+
+    # Take the same lock a turn takes. Otherwise a /clear landing mid-tool-loop
+    # wipes the assistant turn that requested a tool while its result is still
+    # in flight; the result then gets appended to an empty history and the next
+    # request carries a tool_result with no matching tool_use, which both
+    # providers reject with a 400 that wedges the chat.
+    async with _chat_locks[chat_id]:
+        conversation_history.pop(chat_id, None)
+        if store:
+            store.clear(chat_id)
+
     await update.message.reply_text("Conversation history cleared!")
 
 
@@ -824,9 +1034,14 @@ def main():
     initialize_llm()
 
     # Create application
+    # Without concurrent_updates, python-telegram-bot awaits each update in turn
+    # (SimpleUpdateProcessor defaults to max_concurrent_updates=1), so one slow
+    # tool loop blocks every other chat no matter how much work is offloaded to
+    # threads. Per-chat locking still serialises turns within a single chat.
     application = (
         Application.builder()
         .token(TELEGRAM_TOKEN)
+        .concurrent_updates(MAX_CONCURRENT_UPDATES)
         .post_init(_post_init)
         .build()
     )

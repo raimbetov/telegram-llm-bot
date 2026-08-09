@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 # 302s to 169.254.169.254 would otherwise sail straight past the guard.
 MAX_REDIRECTS = 5
 
+# Hard ceiling on how much we pull down. The 8000-char truncation happens after
+# parsing, so without this a link to a multi-gigabyte file is read fully into
+# memory first. The SSRF guard bounds *where* we connect; this bounds how much.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
 
 def _check_public_url(url: str) -> Tuple[bool, str]:
     """
@@ -119,6 +124,30 @@ def fetch_url(url: str, use_playwright: bool = False, timeout: int = 10) -> Dict
         }
 
 
+def _read_capped(response, max_bytes: int) -> bytes:
+    """
+    Read at most `max_bytes` of a streamed response body.
+
+    Args:
+        response: A `requests` response opened with stream=True
+        max_bytes: Ceiling on bytes read
+
+    Returns:
+        The body, truncated at the cap
+    """
+    chunks = []
+    total = 0
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        chunks.append(chunk)
+        total += len(chunk)
+        if total >= max_bytes:
+            logger.warning(
+                f"Response from {response.url} exceeded {max_bytes} bytes; truncating"
+            )
+            break
+    return b"".join(chunks)[:max_bytes]
+
+
 def _fetch_with_requests(url: str, timeout: int) -> Dict[str, Any]:
     """Fetch URL using requests + BeautifulSoup."""
     try:
@@ -133,11 +162,18 @@ def _fetch_with_requests(url: str, timeout: int) -> Dict[str, Any]:
     # Manual redirect handling: each hop is validated before it is requested.
     current = url
     for _ in range(MAX_REDIRECTS + 1):
-        response = requests.get(url=current, headers=headers, timeout=timeout, allow_redirects=False)
+        response = requests.get(
+            url=current,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,  # so the body isn't buffered before the size check
+        )
 
         if response.status_code not in (301, 302, 303, 307, 308):
             break
 
+        response.close()
         location = response.headers.get("Location")
         if not location:
             break
@@ -149,16 +185,22 @@ def _fetch_with_requests(url: str, timeout: int) -> Dict[str, Any]:
     else:
         raise ValueError(f"Too many redirects (>{MAX_REDIRECTS}) starting from {url}")
 
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+        body = _read_capped(response, MAX_RESPONSE_BYTES)
+    finally:
+        response.close()
 
-    soup = BeautifulSoup(response.content, 'html.parser')
+    soup = BeautifulSoup(body, 'html.parser')
 
     # Remove script and style elements
     for script in soup(['script', 'style', 'nav', 'footer', 'header']):
         script.decompose()
 
-    # Extract title
-    title = soup.title.string if soup.title else "No title"
+    # `.string` is None for an empty <title></title>, so the truthiness check on
+    # soup.title isn't enough -- .strip() on None aborted an otherwise fine fetch
+    # and reported it to the model as a failure.
+    title = (soup.title.get_text(strip=True) if soup.title else "") or "No title"
 
     # Extract main content
     # Try to find main content area
@@ -185,7 +227,7 @@ def _fetch_with_requests(url: str, timeout: int) -> Dict[str, Any]:
     return {
         "success": True,
         "url": current,  # final URL after any redirects
-        "title": title.strip(),
+        "title": title,
         "content": text,
     }
 
