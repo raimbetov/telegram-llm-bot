@@ -750,6 +750,57 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"Sorry, {describe_error(e)}")
 
 
+def build_system_prompt() -> str:
+    """
+    Describe the bot to the model, as it is configured right now.
+
+    Includes what the model can't infer: that this chat's history is persisted.
+    Without being told, models answer "I have no memory between sessions" while
+    looking straight at messages from last week.
+    """
+    # Only advertise tools the model can actually reach, otherwise it promises
+    # searches it has no way to run.
+    if llm.supports_tool_calling():
+        capabilities = (
+            "You can search the web, fetch web pages, and analyze YouTube videos. "
+            "When asked to verify claims, provide context, suggest alternatives, or explain simply, "
+            "use the available tools to gather accurate information. "
+        )
+    else:
+        capabilities = (
+            "You have no tools available and cannot browse the web, so answer from your own "
+            "knowledge and say plainly when something may be out of date or unverifiable. "
+        )
+
+    memory = (
+        "This chat's recent messages are saved and given to you with every request, and they "
+        "survive restarts, so never claim that you forget everything between sessions. "
+        "Your memory is limited, though: the oldest exchanges are dropped over time, you cannot "
+        "see other chats, and in groups you only see messages addressed to you. If something "
+        "isn't in the conversation, say you don't have it rather than guessing. "
+        "The user can erase this chat's history with /clear. "
+    )
+
+    return (
+        "You are a helpful AI assistant in a Telegram chat. "
+        + capabilities
+        + memory
+        + "Be concise but thorough in your responses."
+    )
+
+
+def messages_for_request(chat_id: int) -> List[Message]:
+    """
+    Build the message list for an LLM call: a current system prompt plus history.
+
+    The system message saved with a chat is frozen at whatever it said when the
+    chat began, so it goes stale when the prompt or ENABLE_TOOLS changes.
+    """
+    return [Message(role="system", content=build_system_prompt())] + [
+        msg for msg in get_history(chat_id) if msg.role != "system"
+    ]
+
+
 async def run_turn(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -765,30 +816,10 @@ async def run_turn(
         chat_id: Telegram chat ID
         user_message: Extracted user text
     """
-    # Initialize conversation with system message if empty
+    # Seed the chat with a system message. The stored copy only marks the chat as
+    # started; messages_for_request() sends a freshly built one every time.
     if not get_history(chat_id):
-        # Only advertise tools the model can actually reach, otherwise it
-        # promises searches it has no way to run.
-        if llm.supports_tool_calling():
-            capabilities = (
-                "You can search the web, fetch web pages, and analyze YouTube videos. "
-                "When asked to verify claims, provide context, suggest alternatives, or explain simply, "
-                "use the available tools to gather accurate information. "
-            )
-        else:
-            capabilities = (
-                "You have no tools available and cannot browse the web, so answer from your own "
-                "knowledge and say plainly when something may be out of date or unverifiable. "
-            )
-
-        add_to_history(chat_id, Message(
-            role="system",
-            content=(
-                "You are a helpful AI assistant in a Telegram chat. "
-                + capabilities +
-                "Be concise but thorough in your responses."
-            ),
-        ))
+        add_to_history(chat_id, Message(role="system", content=build_system_prompt()))
 
     # Resolve YouTube links eagerly so the transcript is available without
     # spending a tool round-trip. This is folded into the user's own turn
@@ -834,7 +865,7 @@ async def run_turn(
 
     for iteration in range(1, max_iterations + 1):
         response = await generate_with_retry(
-            messages=get_history(chat_id),
+            messages=messages_for_request(chat_id),
             tools=TOOLS if llm.supports_tool_calling() else None,
         )
 
