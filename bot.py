@@ -171,7 +171,16 @@ def _parse_id_set(var_name: str) -> set:
 
 
 # Numeric settings, parsed after the logger exists so failures are reportable.
-MAX_HISTORY_MESSAGES = _parse_int("MAX_HISTORY_MESSAGES", 20, minimum=1)
+# Exchanges remembered per chat: a user message plus everything answering it.
+MAX_HISTORY_TURNS = _parse_int("MAX_HISTORY_TURNS", 30, minimum=1)
+if os.getenv("MAX_HISTORY_MESSAGES"):
+    logger.warning(
+        "MAX_HISTORY_MESSAGES is no longer used; set MAX_HISTORY_TURNS instead "
+        f"(currently {MAX_HISTORY_TURNS} exchanges)"
+    )
+# Recent exchanges that keep their tool calls and results verbatim. Older ones
+# keep only the question and the answer, since page dumps dominate the prompt.
+FULL_TOOL_TURNS = 3
 RATE_LIMIT_PER_MINUTE = _parse_int("RATE_LIMIT_PER_MINUTE", 12, minimum=0)
 LLM_MAX_RETRIES = _parse_int("LLM_MAX_RETRIES", 3, minimum=1)
 MAX_CONCURRENT_UPDATES = _parse_int("MAX_CONCURRENT_UPDATES", 16, minimum=1)
@@ -342,15 +351,16 @@ def execute_tool(tool_name: str, arguments: Dict) -> str:
 
 def _trim_history(history: List[Message]) -> List[Message]:
     """
-    Trim history to MAX_HISTORY_MESSAGES without breaking tool call linkage.
+    Keep the last MAX_HISTORY_TURNS exchanges, dropping old tool traffic.
 
-    A naive tail slice can cut between an assistant turn that requested tools
-    and the tool results answering it. Both providers reject that: OpenAI wants
-    every tool message preceded by its tool_calls, Anthropic wants every
-    tool_result paired with its tool_use. So the window is always advanced to
-    begin on a real user turn. If the budget is too small to hold even one
-    complete turn, the whole current turn is kept and the budget is exceeded --
-    an over-long request beats a malformed one.
+    Counts exchanges rather than messages: one web lookup can add half a dozen
+    messages, so a message budget let a single search evict real conversation.
+
+    Tool calls and their results are only ever kept or dropped together. Both
+    providers reject one without the other: OpenAI wants every tool message
+    preceded by its tool_calls, Anthropic wants every tool_result paired with
+    its tool_use. Working in whole exchanges guarantees that, and the current
+    one is always kept intact however long its tool loop gets.
 
     Args:
         history: Full message list for a chat
@@ -361,23 +371,21 @@ def _trim_history(history: List[Message]) -> List[Message]:
     system_messages = [msg for msg in history if msg.role == "system"]
     rest = [msg for msg in history if msg.role != "system"]
 
-    budget = max(1, MAX_HISTORY_MESSAGES - len(system_messages))
-    if len(rest) <= budget:
+    starts = [i for i, msg in enumerate(rest) if msg.role == "user"]
+    if not starts:
         return system_messages + rest
 
-    window = rest[-budget:]
-    start = next((i for i, msg in enumerate(window) if msg.role == "user"), None)
-    if start is not None:
-        window = window[start:]
-    else:
-        # The window landed entirely inside a tool exchange. Fall back to the
-        # start of the current turn so no tool result is left orphaned.
-        last_user = max(
-            (i for i, msg in enumerate(rest) if msg.role == "user"), default=0
-        )
-        window = rest[last_user:]
+    # Anything before the first user message has lost its question; leave it out.
+    turns = [rest[start:end] for start, end in zip(starts, starts[1:] + [len(rest)])]
+    turns = turns[-MAX_HISTORY_TURNS:]
 
-    return system_messages + window
+    kept = []
+    for age, turn in enumerate(reversed(turns)):
+        if age >= FULL_TOOL_TURNS:
+            turn = [msg for msg in turn if msg.role != "tool" and not msg.tool_calls]
+        kept.append(turn)
+
+    return system_messages + [msg for turn in reversed(kept) for msg in turn]
 
 
 def get_history(chat_id: int) -> List[Message]:

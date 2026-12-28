@@ -38,7 +38,7 @@ class HistoryStore:
     """
     SQLite-backed conversation history.
 
-    Histories are short (bounded by MAX_HISTORY_MESSAGES), so a chat's rows are
+    Histories are short (bounded by MAX_HISTORY_TURNS), so a chat's rows are
     rewritten wholesale on every append. That keeps trimming logic in one place
     -- the store never has to reason about which messages were dropped.
     """

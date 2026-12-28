@@ -125,7 +125,7 @@ Should return bot info, not error.
 # Wait a few minutes, then try again
 
 # Reduce history size in .env
-MAX_HISTORY_MESSAGES=10
+MAX_HISTORY_TURNS=10
 ```
 
 **2. Token limit exceeded**
@@ -134,7 +134,7 @@ MAX_HISTORY_MESSAGES=10
 # In Telegram, send: /clear
 
 # Or reduce history limit in .env
-MAX_HISTORY_MESSAGES=10
+MAX_HISTORY_TURNS=10
 ```
 
 **3. API quota exceeded**
@@ -268,7 +268,7 @@ python bot.py
 **1. Large conversation history**
 ```bash
 # Reduce in .env
-MAX_HISTORY_MESSAGES=10
+MAX_HISTORY_TURNS=10
 ```
 
 **2. Slow LLM model**
@@ -295,7 +295,7 @@ LLM_MODEL=claude-haiku-4-5-20251001  # Anthropic
 LLM_MODEL=gpt-4o-mini              # OpenAI
 
 # 2. Reduce context size
-MAX_HISTORY_MESSAGES=10
+MAX_HISTORY_TURNS=10
 
 # 3. Use free provider
 LLM_PROVIDER=openai-compatible

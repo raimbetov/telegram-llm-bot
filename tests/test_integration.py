@@ -71,7 +71,7 @@ def wired(tmp_path, monkeypatch):
     monkeypatch.setattr(bot, "ALLOWED_USERS", set())
     monkeypatch.setattr(bot, "ALLOWED_GROUPS", set())
     monkeypatch.setattr(bot, "RATE_LIMIT_PER_MINUTE", 0)
-    monkeypatch.setattr(bot, "MAX_HISTORY_MESSAGES", 20)
+    monkeypatch.setattr(bot, "MAX_HISTORY_TURNS", 30)
     # Rate-limiter state is module-global; leaving it dirty makes any test with
     # a nonzero limit depend on execution order.
     bot._user_requests.clear()
