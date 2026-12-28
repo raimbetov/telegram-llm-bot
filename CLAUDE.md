@@ -57,7 +57,7 @@ A turn that ends without a final answer (API error, tool cap, cancellation) is r
 
 `markdown_to_html` stashes code spans and links as `\x00N\x00` placeholders and **restores them in reverse index order**, because a later stash can contain an earlier one (inline code used as a link label). Ascending order leaves raw NUL bytes in the sent message. The link URL is deliberately *not* escaped a second time inside the `_LINK` substitution — the global `html.escape` already ran, and a second pass produces `&amp;amp;`.
 
-**Persistence** ([storage.py](storage.py)). SQLite, one row per message, rewritten wholesale per chat on each append (histories are tiny, and it keeps trimming logic in one place). `tool_calls` round-trip as JSON. `conversation_history` is now an in-memory cache in front of it, loaded lazily per chat — so it is a plain dict, not a `defaultdict`; use `get_history()`, never subscript it directly.
+**Persistence** ([storage.py](storage.py)). SQLite, one row per message, rewritten wholesale per chat on each append (histories are tiny, and it keeps trimming logic in one place). `tool_calls` round-trip as JSON. `conversation_history` is now an in-memory cache in front of it, loaded lazily per chat — so it is a plain dict, not a `defaultdict`; use `get_history()`, never subscript it directly. When a read fails, the store marks the chat unread and refuses to save it, so an unreadable history is never mistaken for an empty one and overwritten; `recover_history()` retries at the start of each turn and merges in what was said meanwhile.
 
 ## Constraints to keep in mind
 

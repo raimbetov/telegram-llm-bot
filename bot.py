@@ -405,6 +405,28 @@ def get_history(chat_id: int) -> List[Message]:
     return conversation_history[chat_id]
 
 
+def recover_history(chat_id: int):
+    """
+    Retry a history load that failed earlier, keeping what was said since.
+
+    Until this succeeds the chat runs from memory alone and nothing is saved,
+    because saving would overwrite the history that couldn't be read. Call it
+    between turns, holding the chat lock.
+    """
+    if not store or not store.is_unread(chat_id):
+        return
+
+    stored = store.load(chat_id)
+    if store.is_unread(chat_id):
+        return
+
+    recent = conversation_history.get(chat_id, [])
+    if stored:
+        recent = [msg for msg in recent if msg.role != "system"]
+    set_history(chat_id, _trim_history(stored + recent))
+    logger.info(f"Recovered saved history for chat {chat_id}")
+
+
 def _evict_stale_state():
     """
     Bound the per-chat and per-user dictionaries.
@@ -832,6 +854,8 @@ async def run_turn(
         chat_id: Telegram chat ID
         user_message: Extracted user text
     """
+    recover_history(chat_id)
+
     # Seed the chat with a system message. The stored copy only marks the chat as
     # started; messages_for_request() sends a freshly built one every time.
     if not get_history(chat_id):
