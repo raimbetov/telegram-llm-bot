@@ -17,6 +17,7 @@ class TestSystemPrompt:
 
         system = llm.calls[0]["messages"][0]
         assert system.role == "system"
+        assert "You remember this chat" in system.content
         assert "survive restarts" in system.content
         assert "/clear" in system.content
 
