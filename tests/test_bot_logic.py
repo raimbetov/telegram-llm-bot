@@ -234,11 +234,26 @@ class TestSSRFGuard:
         "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.5/",
         "http://192.168.1.1/",
+        "http://100.64.0.1/",  # carrier-grade NAT, often a provider's internal network
+        "http://100.127.255.254/",
+        "http://224.0.0.1/",
         "http://[::1]/",
+        "http://[fd12::1]/",
+        "http://[::ffff:100.64.0.1]/",
     ])
     def test_blocks_literal_ips(self, url):
         """No fake_dns needed: getaddrinfo parses numeric addresses without a lookup."""
         assert _check_public_url(url)[0] is False
+
+    @pytest.mark.parametrize("url", [
+        "http://8.8.8.8/",
+        "http://100.63.255.255/",  # either side of the carrier-grade NAT range
+        "http://100.128.0.1/",
+        "http://[2606:4700:4700::1111]/",
+    ])
+    def test_allows_literal_public_ips(self, url):
+        allowed, reason = _check_public_url(url)
+        assert allowed is True, reason
 
     @pytest.mark.parametrize("url", [
         "file:///etc/passwd",
