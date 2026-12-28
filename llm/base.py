@@ -8,7 +8,7 @@ without changing the bot's core logic.
 
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass
@@ -54,9 +54,9 @@ class BaseLLM(ABC):
     """
     Abstract base class for LLM providers.
 
-    All LLM implementations (Anthropic, OpenAI, etc.) must inherit from this class
-    and implement the `generate` method. This ensures a consistent interface across
-    all providers.
+    All LLM implementations (Anthropic, OpenAI, etc.) inherit from this class and
+    implement `generate`. `supports_tool_calling` is concrete and honours the
+    `supports_tools` flag; override it only to add a capability check on top.
     """
 
     def __init__(self, api_key: str, model: str, **kwargs):
@@ -66,11 +66,16 @@ class BaseLLM(ABC):
         Args:
             api_key: API key for the LLM provider
             model: Model name/identifier to use
-            **kwargs: Additional provider-specific configuration
+            **kwargs: Additional provider-specific configuration. `supports_tools`
+                is honoured by every provider as an operator-facing kill switch.
         """
         self.api_key = api_key
         self.model = model
         self.config = kwargs
+        # Every subclass must respect this. It used to be read only by
+        # OpenAICompatibleLLM, so ENABLE_TOOLS=false silently did nothing on the
+        # anthropic and openai providers.
+        self._supports_tools = kwargs.get("supports_tools", True)
 
     @abstractmethod
     def generate(
@@ -96,12 +101,15 @@ class BaseLLM(ABC):
         """
         pass
 
-    @abstractmethod
     def supports_tool_calling(self) -> bool:
         """
-        Check if this LLM provider supports native tool/function calling.
+        Whether tool calling is available for this provider right now.
+
+        Defaults to the `supports_tools` flag. Override only to add a
+        provider-side capability check, and keep honouring the flag -- an
+        operator setting ENABLE_TOOLS=false must always win.
 
         Returns:
             True if the provider supports tool calling, False otherwise
         """
-        pass
+        return self._supports_tools

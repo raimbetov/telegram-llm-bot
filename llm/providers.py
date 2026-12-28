@@ -171,9 +171,6 @@ class AnthropicLLM(BaseLLM):
         except ImportError:
             raise ImportError("Please install anthropic: pip install anthropic")
 
-    def supports_tool_calling(self) -> bool:
-        return True
-
     def generate(
         self,
         messages: List[Message],
@@ -248,9 +245,6 @@ class OpenAILLM(BaseLLM):
         except ImportError:
             raise ImportError("Please install openai: pip install openai")
 
-    def supports_tool_calling(self) -> bool:
-        return True
-
     def generate(
         self,
         messages: List[Message],
@@ -321,13 +315,10 @@ class OpenAICompatibleLLM(OpenAILLM):
         if not base_url:
             raise ValueError("base_url is required for OpenAI-compatible providers")
         super().__init__(api_key, model, base_url, **kwargs)
-        self._supports_tools = kwargs.get("supports_tools", True)
-        logger.info(f"Initialized OpenAI-compatible provider with base_url: {base_url}")
-
-    def supports_tool_calling(self) -> bool:
-        # Some OpenAI-compatible providers don't support tool calling
-        # Can be configured via supports_tools parameter
-        return self._supports_tools
+        logger.info(
+            f"Initialized OpenAI-compatible provider with base_url: {base_url} "
+            f"(tools: {self.supports_tool_calling()})"
+        )
 
 
 def get_llm_provider(

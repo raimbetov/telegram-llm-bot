@@ -373,8 +373,14 @@ so check startup logs for `contains a malformed ID` after editing these.
 ENABLE_TOOLS=true          # false disables web search, URL fetch, and YouTube tools
 DB_PATH=history.db         # where conversation history is persisted
 RATE_LIMIT_PER_MINUTE=12   # per-user cap; 0 disables
-LLM_MAX_RETRIES=3          # attempts per LLM call; retries 429/5xx with backoff
+LLM_MAX_RETRIES=3          # attempts per LLM call; retries 429/5xx/timeouts with backoff
+MAX_CONCURRENT_UPDATES=16  # updates handled at once; 1 makes one chat block all others
+MAX_YOUTUBE_LINKS=3        # links resolved eagerly per message
+MAX_CACHED_CHATS=500       # in-memory history cache size; evicted chats reload from SQLite
 ```
+
+Malformed values are logged and replaced with the default rather than crashing
+the bot at startup.
 
 ### Playwright for JavaScript Sites
 
@@ -465,12 +471,14 @@ pip install -r requirements.txt
 ### Running Tests
 
 ```bash
-python -m pytest
+pip install -r requirements-dev.txt
+python -m pytest        # or plain `pytest`
 ```
 
 The suite covers provider translation, message formatting, history trimming,
 persistence, rate limiting, the SSRF guard, and the full handler wiring with a
-faked LLM. No network or API keys required.
+faked LLM, plus regression tests for every bug found in review. No network or
+API keys required — DNS is stubbed, so it runs offline.
 
 ## Security Considerations
 
