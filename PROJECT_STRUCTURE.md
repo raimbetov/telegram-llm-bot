@@ -269,7 +269,7 @@ Used by bot for all generation
 - `SEARCH_ENGINE` - Search engine (tavily/brave/duckduckgo; default: tavily)
 - `TAVILY_API_KEY` - Tavily API key (needed for the default engine)
 - `BRAVE_API_KEY` - Brave Search API key
-- `MAX_HISTORY_MESSAGES` - Chat history limit (default: 20; soft during a tool exchange)
+- `MAX_HISTORY_TURNS` - Exchanges remembered per chat (default: 30)
 - `ENABLE_TOOLS` - Set `false` to disable all tools (default: true)
 - `DB_PATH` - SQLite history location (default: `history.db`)
 - `RATE_LIMIT_PER_MINUTE` - Per-user cap (default: 12; `0` disables)

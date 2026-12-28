@@ -14,8 +14,9 @@ from tools.web_tools import _check_public_url
 
 @pytest.fixture
 def tight_history(monkeypatch):
-    """A budget small enough that trimming bites mid-tool-exchange."""
-    monkeypatch.setattr(bot, "MAX_HISTORY_MESSAGES", 5)
+    """Limits small enough that trimming bites within a few exchanges."""
+    monkeypatch.setattr(bot, "MAX_HISTORY_TURNS", 3)
+    monkeypatch.setattr(bot, "FULL_TOOL_TURNS", 1)
 
 
 def _tool_turn(call_id="a"):
@@ -46,24 +47,51 @@ class TestTrimHistory:
         assert first.role == "user"
 
     def test_tool_result_is_never_orphaned(self, tight_history):
-        """A naive tail slice would cut between tool_calls and its result."""
-        history = [Message(role="system", content="s"), Message(role="user", content="u")]
-        history += _tool_turn("a")
-        history += _tool_turn("b")
-        trimmed = bot._trim_history(history)
+        """Checked after every append, as add_to_history does it."""
+        history = [Message(role="system", content="s")]
+        for turn in range(8):
+            steps = [Message(role="user", content=f"u{turn}")]
+            for call in range(turn % 3):
+                steps += _tool_turn(f"{turn}-{call}")
+            steps.append(Message(role="assistant", content=f"a{turn}"))
+            for step in steps:
+                history = bot._trim_history(history + [step])
+                pending = set()
+                for msg in history:
+                    if msg.role == "tool":
+                        assert msg.tool_call_id in pending
+                        pending.remove(msg.tool_call_id)
+                    else:
+                        # Only the exchange in progress may await a result.
+                        assert not pending
+                        pending = {tc.id for tc in msg.tool_calls or []}
 
-        callers = {tc.id for m in trimmed if m.tool_calls for tc in m.tool_calls}
-        results = {m.tool_call_id for m in trimmed if m.role == "tool"}
-        assert results <= callers
-
-    def test_budget_exceeded_rather_than_split_a_turn(self, tight_history):
+    def test_current_turn_is_never_split(self, tight_history):
         """An over-long request beats a malformed one."""
-        history = [Message(role="system", content="s"), Message(role="user", content="u")]
-        for i in range(4):
-            history += _tool_turn(f"call{i}")
+        current = [Message(role="user", content="u")]
+        for i in range(10):
+            current += _tool_turn(f"call{i}")
+        old = [Message(role="user", content="old"), Message(role="assistant", content="a")]
+        assert bot._trim_history(old + current) == old + current
+
+    def test_tool_use_does_not_evict_conversation(self, tight_history):
+        """One search used to push real exchanges out of the window."""
+        history = []
+        for i in range(3):
+            history.append(Message(role="user", content=f"u{i}"))
+            for call in range(4):
+                history += _tool_turn(f"{i}-{call}")
+            history.append(Message(role="assistant", content=f"a{i}"))
         trimmed = bot._trim_history(history)
-        assert len(trimmed) > bot.MAX_HISTORY_MESSAGES
-        assert next(m for m in trimmed if m.role != "system").role == "user"
+        said = [m.content for m in trimmed if m.role != "tool" and not m.tool_calls]
+        assert said == ["u0", "a0", "u1", "a1", "u2", "a2"]
+        assert {m.tool_call_id for m in trimmed if m.role == "tool"} == {f"2-{c}" for c in range(4)}
+
+    def test_oldest_exchanges_are_dropped(self, tight_history):
+        history = []
+        for i in range(5):
+            history += [Message(role="user", content=f"u{i}"), Message(role="assistant", content=f"a{i}")]
+        assert [m.content for m in bot._trim_history(history)] == ["u2", "a2", "u3", "a3", "u4", "a4"]
 
     def test_never_returns_empty(self, tight_history):
         history = [Message(role="user", content="u")] + _tool_turn()

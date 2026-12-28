@@ -54,7 +54,7 @@ Don't set `SEARCH_ENGINE=duckduckgo`. It needs no key, but it's unauthenticated
 scraping and now returns `202 Ratelimit` on every backend.
 
 **Optional:**
-- `MAX_HISTORY_MESSAGES` - Default: `20`
+- `MAX_HISTORY_TURNS` - Default: `30` exchanges
 - `ENABLE_TOOLS` - Default: `true`; set `false` to disable web search, URL fetch, and YouTube
 - `DB_PATH` - Default: `history.db` (see "Persistent History" below)
 - `RATE_LIMIT_PER_MINUTE` - Default: `12`; `0` disables
@@ -157,7 +157,7 @@ distinct message.
 #### Out of Memory
 
 If the bot crashes due to memory:
-1. Reduce `MAX_HISTORY_MESSAGES` (try `10`)
+1. Reduce `MAX_HISTORY_TURNS` (try `10`)
 2. Consider upgrading Railway plan
 3. Check for memory leaks in logs
 
@@ -204,7 +204,7 @@ Use `screen`, `tmux`, or `systemd` to keep it running.
 ### Cost Optimization
 
 - Use cheaper LLM models (e.g., `gpt-4o-mini` or Groq's free tier)
-- Reduce `MAX_HISTORY_MESSAGES` to save tokens
+- Reduce `MAX_HISTORY_TURNS` to save tokens
 - Use DuckDuckGo search (free) instead of paid alternatives
 - Monitor usage to avoid unexpected costs
 

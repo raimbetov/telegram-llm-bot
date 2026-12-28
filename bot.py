@@ -171,7 +171,16 @@ def _parse_id_set(var_name: str) -> set:
 
 
 # Numeric settings, parsed after the logger exists so failures are reportable.
-MAX_HISTORY_MESSAGES = _parse_int("MAX_HISTORY_MESSAGES", 20, minimum=1)
+# Exchanges remembered per chat: a user message plus everything answering it.
+MAX_HISTORY_TURNS = _parse_int("MAX_HISTORY_TURNS", 30, minimum=1)
+if os.getenv("MAX_HISTORY_MESSAGES"):
+    logger.warning(
+        "MAX_HISTORY_MESSAGES is no longer used; set MAX_HISTORY_TURNS instead "
+        f"(currently {MAX_HISTORY_TURNS} exchanges)"
+    )
+# Recent exchanges that keep their tool calls and results verbatim. Older ones
+# keep only the question and the answer, since page dumps dominate the prompt.
+FULL_TOOL_TURNS = 3
 RATE_LIMIT_PER_MINUTE = _parse_int("RATE_LIMIT_PER_MINUTE", 12, minimum=0)
 LLM_MAX_RETRIES = _parse_int("LLM_MAX_RETRIES", 3, minimum=1)
 MAX_CONCURRENT_UPDATES = _parse_int("MAX_CONCURRENT_UPDATES", 16, minimum=1)
@@ -342,15 +351,16 @@ def execute_tool(tool_name: str, arguments: Dict) -> str:
 
 def _trim_history(history: List[Message]) -> List[Message]:
     """
-    Trim history to MAX_HISTORY_MESSAGES without breaking tool call linkage.
+    Keep the last MAX_HISTORY_TURNS exchanges, dropping old tool traffic.
 
-    A naive tail slice can cut between an assistant turn that requested tools
-    and the tool results answering it. Both providers reject that: OpenAI wants
-    every tool message preceded by its tool_calls, Anthropic wants every
-    tool_result paired with its tool_use. So the window is always advanced to
-    begin on a real user turn. If the budget is too small to hold even one
-    complete turn, the whole current turn is kept and the budget is exceeded --
-    an over-long request beats a malformed one.
+    Counts exchanges rather than messages: one web lookup can add half a dozen
+    messages, so a message budget let a single search evict real conversation.
+
+    Tool calls and their results are only ever kept or dropped together. Both
+    providers reject one without the other: OpenAI wants every tool message
+    preceded by its tool_calls, Anthropic wants every tool_result paired with
+    its tool_use. Working in whole exchanges guarantees that, and the current
+    one is always kept intact however long its tool loop gets.
 
     Args:
         history: Full message list for a chat
@@ -361,23 +371,21 @@ def _trim_history(history: List[Message]) -> List[Message]:
     system_messages = [msg for msg in history if msg.role == "system"]
     rest = [msg for msg in history if msg.role != "system"]
 
-    budget = max(1, MAX_HISTORY_MESSAGES - len(system_messages))
-    if len(rest) <= budget:
+    starts = [i for i, msg in enumerate(rest) if msg.role == "user"]
+    if not starts:
         return system_messages + rest
 
-    window = rest[-budget:]
-    start = next((i for i, msg in enumerate(window) if msg.role == "user"), None)
-    if start is not None:
-        window = window[start:]
-    else:
-        # The window landed entirely inside a tool exchange. Fall back to the
-        # start of the current turn so no tool result is left orphaned.
-        last_user = max(
-            (i for i, msg in enumerate(rest) if msg.role == "user"), default=0
-        )
-        window = rest[last_user:]
+    # Anything before the first user message has lost its question; leave it out.
+    turns = [rest[start:end] for start, end in zip(starts, starts[1:] + [len(rest)])]
+    turns = turns[-MAX_HISTORY_TURNS:]
 
-    return system_messages + window
+    kept = []
+    for age, turn in enumerate(reversed(turns)):
+        if age >= FULL_TOOL_TURNS:
+            turn = [msg for msg in turn if msg.role != "tool" and not msg.tool_calls]
+        kept.append(turn)
+
+    return system_messages + [msg for turn in reversed(kept) for msg in turn]
 
 
 def get_history(chat_id: int) -> List[Message]:
@@ -428,11 +436,14 @@ def add_to_history(chat_id: int, message: Message):
         chat_id: Telegram chat ID
         message: Message to add
     """
-    history = get_history(chat_id)
-    history.append(message)
-    conversation_history[chat_id] = _trim_history(history)
+    set_history(chat_id, _trim_history(get_history(chat_id) + [message]))
+
+
+def set_history(chat_id: int, messages: List[Message]):
+    """Replace a chat's history, in memory and on disk."""
+    conversation_history[chat_id] = messages
     if store:
-        store.replace(chat_id, conversation_history[chat_id])
+        store.replace(chat_id, messages)
 
 
 def is_rate_limited(user_id: int) -> bool:
@@ -750,6 +761,57 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"Sorry, {describe_error(e)}")
 
 
+def build_system_prompt() -> str:
+    """
+    Describe the bot to the model, as it is configured right now.
+
+    Includes what the model can't infer: that this chat's history is persisted.
+    Without being told, models answer "I have no memory between sessions" while
+    looking straight at messages from last week.
+    """
+    # Only advertise tools the model can actually reach, otherwise it promises
+    # searches it has no way to run.
+    if llm.supports_tool_calling():
+        capabilities = (
+            "You can search the web, fetch web pages, and analyze YouTube videos. "
+            "When asked to verify claims, provide context, suggest alternatives, or explain simply, "
+            "use the available tools to gather accurate information. "
+        )
+    else:
+        capabilities = (
+            "You have no tools available and cannot browse the web, so answer from your own "
+            "knowledge and say plainly when something may be out of date or unverifiable. "
+        )
+
+    memory = (
+        "This chat's recent messages are saved and given to you with every request, and they "
+        "survive restarts, so never claim that you forget everything between sessions. "
+        "Your memory is limited, though: the oldest exchanges are dropped over time, you cannot "
+        "see other chats, and in groups you only see messages addressed to you. If something "
+        "isn't in the conversation, say you don't have it rather than guessing. "
+        "The user can erase this chat's history with /clear. "
+    )
+
+    return (
+        "You are a helpful AI assistant in a Telegram chat. "
+        + capabilities
+        + memory
+        + "Be concise but thorough in your responses."
+    )
+
+
+def messages_for_request(chat_id: int) -> List[Message]:
+    """
+    Build the message list for an LLM call: a current system prompt plus history.
+
+    The system message saved with a chat is frozen at whatever it said when the
+    chat began, so it goes stale when the prompt or ENABLE_TOOLS changes.
+    """
+    return [Message(role="system", content=build_system_prompt())] + [
+        msg for msg in get_history(chat_id) if msg.role != "system"
+    ]
+
+
 async def run_turn(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -765,30 +827,10 @@ async def run_turn(
         chat_id: Telegram chat ID
         user_message: Extracted user text
     """
-    # Initialize conversation with system message if empty
+    # Seed the chat with a system message. The stored copy only marks the chat as
+    # started; messages_for_request() sends a freshly built one every time.
     if not get_history(chat_id):
-        # Only advertise tools the model can actually reach, otherwise it
-        # promises searches it has no way to run.
-        if llm.supports_tool_calling():
-            capabilities = (
-                "You can search the web, fetch web pages, and analyze YouTube videos. "
-                "When asked to verify claims, provide context, suggest alternatives, or explain simply, "
-                "use the available tools to gather accurate information. "
-            )
-        else:
-            capabilities = (
-                "You have no tools available and cannot browse the web, so answer from your own "
-                "knowledge and say plainly when something may be out of date or unverifiable. "
-            )
-
-        add_to_history(chat_id, Message(
-            role="system",
-            content=(
-                "You are a helpful AI assistant in a Telegram chat. "
-                + capabilities +
-                "Be concise but thorough in your responses."
-            ),
-        ))
+        add_to_history(chat_id, Message(role="system", content=build_system_prompt()))
 
     # Resolve YouTube links eagerly so the transcript is available without
     # spending a tool round-trip. This is folded into the user's own turn
@@ -826,15 +868,34 @@ async def run_turn(
             f"ask about them one at a time.]"
         )
 
+    history_before = list(get_history(chat_id))
     add_to_history(chat_id, Message(role="user", content="\n\n".join(turn_parts)))
+    try:
+        await answer_turn(update, chat_id)
+    finally:
+        # No final answer (API error, tool cap, shutdown mid-turn): forget the
+        # attempt, so resending doesn't stack unanswered copies of the question.
+        # An answer Telegram failed to deliver is still saved and is kept.
+        last = get_history(chat_id)[-1]
+        if last.role != "assistant" or last.tool_calls:
+            set_history(chat_id, history_before)
 
+
+async def answer_turn(update: Update, chat_id: int):
+    """
+    Get the model's answer to the latest user message, running tools as asked.
+
+    Args:
+        update: Telegram update
+        chat_id: Telegram chat ID
+    """
     # Tool loop: keep going while the model asks for tools, up to a cap.
     max_iterations = 5
     replied = False
 
     for iteration in range(1, max_iterations + 1):
         response = await generate_with_retry(
-            messages=get_history(chat_id),
+            messages=messages_for_request(chat_id),
             tools=TOOLS if llm.supports_tool_calling() else None,
         )
 

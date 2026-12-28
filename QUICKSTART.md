@@ -116,7 +116,7 @@ Search for the latest news about AI
 
 ### Rate limiting / Too many requests from the provider
 - The bot already retries 429s and 5xx with backoff (`LLM_MAX_RETRIES`)
-- If it persists, wait a few minutes or reduce `MAX_HISTORY_MESSAGES`
+- If it persists, wait a few minutes or reduce `MAX_HISTORY_TURNS`
 
 ## Next Steps
 
