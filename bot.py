@@ -783,13 +783,18 @@ def build_system_prompt() -> str:
             "knowledge and say plainly when something may be out of date or unverifiable. "
         )
 
+    # Lead with what it does remember: stressing the limits first made the model
+    # answer "do you remember our earlier conversations?" with "No".
     memory = (
-        "This chat's recent messages are saved and given to you with every request, and they "
-        "survive restarts, so never claim that you forget everything between sessions. "
-        "Your memory is limited, though: the oldest exchanges are dropped over time, you cannot "
-        "see other chats, and in groups you only see messages addressed to you. If something "
-        "isn't in the conversation, say you don't have it rather than guessing. "
-        "The user can erase this chat's history with /clear. "
+        "You remember this chat: its recent messages are saved, survive restarts, and are "
+        "included in every request. The messages that follow are your conversation so far, "
+        "even if parts of it happened days ago. If asked whether you remember earlier "
+        "conversations, say yes and mention what you recall from those messages; if there are "
+        "none before the question, say this chat has no saved history yet. "
+        "If something isn't there, say you don't have it rather than guessing; the oldest "
+        "exchanges are dropped over time. Only if it's relevant, explain that other chats are "
+        "separate, that in groups you only see messages addressed to you, and that /clear "
+        "erases this chat's history. "
     )
 
     return (
