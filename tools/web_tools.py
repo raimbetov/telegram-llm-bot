@@ -61,8 +61,11 @@ def _check_public_url(url: str) -> Tuple[bool, str]:
             ip = ipaddress.ip_address(info[4][0])
         except ValueError:
             continue
+        # is_global alone isn't enough (it accepts some multicast), and neither
+        # are the others: only it rejects carrier-grade NAT, 100.64.0.0/10.
         if (
-            ip.is_private
+            not ip.is_global
+            or ip.is_private
             or ip.is_loopback
             or ip.is_link_local
             or ip.is_reserved

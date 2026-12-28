@@ -240,13 +240,14 @@ For providers without native tool calling:
 Each chat (direct or group) has its own conversation history:
 
 - Persisted to SQLite at `DB_PATH` (default `history.db`), so it survives restarts
-- Limited to `MAX_HISTORY_MESSAGES` (default: 20) to manage token usage
+- Limited to the last `MAX_HISTORY_TURNS` exchanges (default: 30) to manage token usage
 - Includes system message, user messages, and assistant responses
-- Tool results are added to history for context
+- Tool results are kept for the last 3 exchanges; older ones keep only the question and answer
 
-`MAX_HISTORY_MESSAGES` is a **soft** limit during a tool exchange. Trimming never
-splits an assistant's tool calls from the results answering them — both providers
-reject that — so a turn in progress is kept whole even if it exceeds the budget.
+An exchange is one user message plus everything answering it, however many tool
+calls that took. Trimming never splits an assistant's tool calls from the results
+answering them — both providers reject that. `MAX_HISTORY_MESSAGES`, which counted
+tool traffic too, is no longer used.
 
 On Railway and similar platforms the container filesystem is ephemeral. Point
 `DB_PATH` at a mounted volume if you want history to survive redeploys; without
@@ -404,10 +405,10 @@ nothing in `bot.py` ever sets it, so installing Playwright alone changes nothing
 
 ### Conversation History Limit
 
-Adjust the number of messages kept in history:
+Adjust the number of exchanges kept in history:
 
 ```bash
-MAX_HISTORY_MESSAGES=30  # Increase for more context (uses more tokens)
+MAX_HISTORY_TURNS=50  # Increase for more context (uses more tokens)
 ```
 
 ## Troubleshooting
@@ -439,7 +440,7 @@ Make sure you:
 - "You're sending messages faster than I can keep up" is the bot's own limit —
   tune `RATE_LIMIT_PER_MINUTE`
 - Provider 429s are retried automatically with backoff (`LLM_MAX_RETRIES`)
-- Reduce `MAX_HISTORY_MESSAGES` to use fewer tokens per call
+- Reduce `MAX_HISTORY_TURNS` to use fewer tokens per call
 
 ### Import errors
 

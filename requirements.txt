@@ -1,15 +1,15 @@
 # Core dependencies
 python-telegram-bot==20.8
-python-dotenv==1.0.0
+python-dotenv==1.2.5
 
 # LLM providers
 anthropic==0.121.0
 openai==2.53.0
 
 # Web scraping and tools
-requests==2.32.3
+requests==2.34.2
 beautifulsoup4==4.12.3
-lxml==5.3.0
+lxml==6.2.1
 
 # YouTube tools
 # yt-dlp goes stale fast; when extraction starts failing, bump it first.

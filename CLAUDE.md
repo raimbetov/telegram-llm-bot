@@ -43,9 +43,11 @@ YouTube links are additionally resolved *eagerly* in `handle_message()`, outside
 
 The Anthropic conversion path is unit-tested for shape but has not been exercised against the live API — the configured provider is `openai-compatible`.
 
-**Conversation state.** A module-level `conversation_history: Dict[int, List[Message]]` keyed by Telegram `chat_id` — in-memory, per-process, lost on restart, shared by all users in a group. The system prompt is seeded lazily on the first message of an empty chat (and varies on whether tools are enabled), so `/clear` also resets it.
+**Conversation state.** History is keyed by Telegram `chat_id` and shared by all users in a group; it lives in SQLite with an in-memory cache in front (see Persistence). The system prompt is **rebuilt for every request** by `messages_for_request()`; the stored `system` row only marks a chat as started, so never send `get_history()` to the model directly. The prompt tells the model its history is persisted — without that, it tells users it has no memory.
 
-`_trim_history()` enforces `MAX_HISTORY_MESSAGES` but **treats it as a soft limit**: a plain tail slice can cut between an assistant's `tool_calls` and the results answering them, which both providers reject. The window is advanced to start on a real `user` turn, and if the budget can't hold one complete turn the whole turn is kept and the budget is exceeded. Preserve that property when changing trimming — the deployed `MAX_HISTORY_MESSAGES=5` hits this path on every multi-tool exchange.
+`_trim_history()` keeps the last `MAX_HISTORY_TURNS` exchanges, where an exchange is a `user` message plus everything up to the next one. All but the newest `FULL_TOOL_TURNS` lose their tool calls *and* results, keeping only question and answer. Always drop those as a pair and never split the current exchange: both providers reject a call without its result or vice versa. It replaced `MAX_HISTORY_MESSAGES`, which counted tool traffic, so one web search evicted several real exchanges.
+
+A turn that ends without a final answer (API error, tool cap, cancellation) is rolled back by `run_turn`, so history only holds answered exchanges. The rollback relies on holding the chat lock.
 
 **Access control.** Two env allowlists, gated on chat-ID sign: negative `chat_id` → checked against `ALLOWED_GROUPS`, positive → `user_id` checked against `ALLOWED_USERS`. If both lists are empty the bot is fully public. `/chatid` intentionally bypasses the group check (checking only `ALLOWED_USERS`) so an admin can discover a new group's ID before allowlisting it — preserve that asymmetry when touching it.
 
@@ -55,7 +57,7 @@ The Anthropic conversion path is unit-tested for shape but has not been exercise
 
 `markdown_to_html` stashes code spans and links as `\x00N\x00` placeholders and **restores them in reverse index order**, because a later stash can contain an earlier one (inline code used as a link label). Ascending order leaves raw NUL bytes in the sent message. The link URL is deliberately *not* escaped a second time inside the `_LINK` substitution — the global `html.escape` already ran, and a second pass produces `&amp;amp;`.
 
-**Persistence** ([storage.py](storage.py)). SQLite, one row per message, rewritten wholesale per chat on each append (histories are tiny, and it keeps trimming logic in one place). `tool_calls` round-trip as JSON. `conversation_history` is now an in-memory cache in front of it, loaded lazily per chat — so it is a plain dict, not a `defaultdict`; use `get_history()`, never subscript it directly.
+**Persistence** ([storage.py](storage.py)). SQLite, one row per message, rewritten wholesale per chat on each append (histories are tiny, and it keeps trimming logic in one place). `tool_calls` round-trip as JSON. `conversation_history` is now an in-memory cache in front of it, loaded lazily per chat — so it is a plain dict, not a `defaultdict`; use `get_history()`, never subscript it directly. When a read fails, the store marks the chat unread and refuses to save it, so an unreadable history is never mistaken for an empty one and overwritten; `recover_history()` retries at the start of each turn and merges in what was said meanwhile.
 
 ## Constraints to keep in mind
 

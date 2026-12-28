@@ -38,7 +38,7 @@ class HistoryStore:
     """
     SQLite-backed conversation history.
 
-    Histories are short (bounded by MAX_HISTORY_MESSAGES), so a chat's rows are
+    Histories are short (bounded by MAX_HISTORY_TURNS), so a chat's rows are
     rewritten wholesale on every append. That keeps trimming logic in one place
     -- the store never has to reason about which messages were dropped.
     """
@@ -46,6 +46,8 @@ class HistoryStore:
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.Lock()
+        # Chats whose saved rows could not be read, so must not be overwritten.
+        self._unread = set()
         # check_same_thread=False: writes can arrive from asyncio worker threads.
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -61,6 +63,10 @@ class HistoryStore:
         convenience, not correctness -- a corrupt file or a volume that vanished
         after a redeploy should cost the chat its backlog, not fail every
         message in it forever.
+
+        The chat is then marked unread, and replace() leaves its rows alone
+        until a later load() succeeds. Otherwise one failed read would look like
+        an empty chat, and the next message would overwrite the real history.
         """
         try:
             with self._lock:
@@ -71,7 +77,9 @@ class HistoryStore:
                 ).fetchall()
         except sqlite3.Error as e:
             logger.error(f"Could not load history for chat {chat_id}: {e}")
+            self._unread.add(chat_id)
             return []
+        self._unread.discard(chat_id)
 
         messages = []
         for role, content, tool_calls, tool_call_id, name in rows:
@@ -86,8 +94,18 @@ class HistoryStore:
             )
         return messages
 
+    def is_unread(self, chat_id: int) -> bool:
+        """Whether the last attempt to read this chat's history failed."""
+        return chat_id in self._unread
+
     def replace(self, chat_id: int, messages: List[Message]) -> None:
-        """Replace a chat's stored history with `messages`."""
+        """Replace a chat's stored history, unless it holds rows we couldn't read."""
+        if chat_id in self._unread:
+            logger.warning(
+                f"Not saving history for chat {chat_id}: its stored history "
+                f"could not be read and would be overwritten"
+            )
+            return
         rows = [
             (
                 chat_id,
@@ -119,6 +137,7 @@ class HistoryStore:
         try:
             with self._lock, self._conn:
                 self._conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+            self._unread.discard(chat_id)
         except sqlite3.Error as e:
             logger.error(f"Could not clear history for chat {chat_id}: {e}")
 
