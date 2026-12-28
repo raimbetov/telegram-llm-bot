@@ -436,11 +436,14 @@ def add_to_history(chat_id: int, message: Message):
         chat_id: Telegram chat ID
         message: Message to add
     """
-    history = get_history(chat_id)
-    history.append(message)
-    conversation_history[chat_id] = _trim_history(history)
+    set_history(chat_id, _trim_history(get_history(chat_id) + [message]))
+
+
+def set_history(chat_id: int, messages: List[Message]):
+    """Replace a chat's history, in memory and on disk."""
+    conversation_history[chat_id] = messages
     if store:
-        store.replace(chat_id, conversation_history[chat_id])
+        store.replace(chat_id, messages)
 
 
 def is_rate_limited(user_id: int) -> bool:
@@ -865,8 +868,27 @@ async def run_turn(
             f"ask about them one at a time.]"
         )
 
+    history_before = list(get_history(chat_id))
     add_to_history(chat_id, Message(role="user", content="\n\n".join(turn_parts)))
+    try:
+        await answer_turn(update, chat_id)
+    finally:
+        # No final answer (API error, tool cap, shutdown mid-turn): forget the
+        # attempt, so resending doesn't stack unanswered copies of the question.
+        # An answer Telegram failed to deliver is still saved and is kept.
+        last = get_history(chat_id)[-1]
+        if last.role != "assistant" or last.tool_calls:
+            set_history(chat_id, history_before)
 
+
+async def answer_turn(update: Update, chat_id: int):
+    """
+    Get the model's answer to the latest user message, running tools as asked.
+
+    Args:
+        update: Telegram update
+        chat_id: Telegram chat ID
+    """
     # Tool loop: keep going while the model asks for tools, up to a cap.
     max_iterations = 5
     replied = False

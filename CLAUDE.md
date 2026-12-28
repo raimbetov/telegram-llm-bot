@@ -47,6 +47,8 @@ The Anthropic conversion path is unit-tested for shape but has not been exercise
 
 `_trim_history()` keeps the last `MAX_HISTORY_TURNS` exchanges, where an exchange is a `user` message plus everything up to the next one. All but the newest `FULL_TOOL_TURNS` lose their tool calls *and* results, keeping only question and answer. Always drop those as a pair and never split the current exchange: both providers reject a call without its result or vice versa. It replaced `MAX_HISTORY_MESSAGES`, which counted tool traffic, so one web search evicted several real exchanges.
 
+A turn that ends without a final answer (API error, tool cap, cancellation) is rolled back by `run_turn`, so history only holds answered exchanges. The rollback relies on holding the chat lock.
+
 **Access control.** Two env allowlists, gated on chat-ID sign: negative `chat_id` → checked against `ALLOWED_GROUPS`, positive → `user_id` checked against `ALLOWED_USERS`. If both lists are empty the bot is fully public. `/chatid` intentionally bypasses the group check (checking only `ALLOWED_USERS`) so an admin can discover a new group's ID before allowlisting it — preserve that asymmetry when touching it.
 
 **Response gating.** `should_respond()`: always in private chats; in groups only on `@botusername` mention or a reply to the bot. `extract_user_message()` then strips the mention and prepends `[Forwarded message]` / `[Replying to: ...]` markers so that context reaches the model as plain text.
