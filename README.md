@@ -141,6 +141,41 @@ Get your API key from: https://platform.openai.com/api-keys
 - `gpt-4o-mini` (Faster, cheaper)
 - `gpt-4-turbo`
 
+### Cheaper Inference and FreeAI
+
+Keep `TELEGRAM_TOKEN` set. Choose one block, fill in the matching key and
+restart the bot. Both presets use fixed Chat Completions endpoints and
+ignore `LLM_API_KEY`, `LLM_MODEL` and `LLM_BASE_URL`. Unset `OPENAI_CUSTOM_HEADERS`
+to avoid forwarding headers intended for another service.
+
+**[Cheaper Inference](https://www.cheaperinference.com/docs)** charges for
+inference. The bot requests model lock for the selected model. The model
+line in each block shows the default and can be omitted.
+
+```bash
+LLM_PROVIDER=cheaper-inference
+CHEAPER_INFERENCE_API_KEY=
+CHEAPER_INFERENCE_MODEL=gpt-4.1-mini
+```
+
+**[FreeAI](https://www.freeai.com/docs)** can select a different model on
+each request. Its [upstream providers may train on inputs](https://www.freeai.com/privacy).
+Auto routes accept function tools when a compatible model is available.
+
+```bash
+LLM_PROVIDER=freeai
+FREEAI_API_KEY=
+FREEAI_MODEL=auto/chat:free
+```
+
+Set `ALLOWED_USERS` and `ALLOWED_GROUPS` and tell participants what leaves
+Telegram. Requests include recent chat history, quoted or forwarded text
+and tool results. `ENABLE_TOOLS=false` disables new function calls. The bot
+still resolves YouTube links eagerly and can include previously saved results.
+
+Check configuration offline with `python -c "import bot; bot.initialize_llm()"`.
+The live `test_llm.py` script expects a shared key and does not support these presets.
+
 ### Nebius AI Studio
 
 Nebius provides free access to various open-source models.
@@ -239,7 +274,7 @@ For providers without native tool calling:
 
 Each chat (direct or group) has its own conversation history:
 
-- Persisted to SQLite at `DB_PATH` (default `history.db`), so it survives restarts
+- Persisted to SQLite using `DB_PATH` (default `history.db`), so it survives restarts
 - Limited to the last `MAX_HISTORY_TURNS` exchanges (default: 30) to manage token usage
 - Includes system message, user messages, and assistant responses
 - Tool results are kept for the last 3 exchanges; older ones keep only the question and answer
@@ -253,7 +288,10 @@ On Railway and similar platforms the container filesystem is ephemeral. Point
 `DB_PATH` at a mounted volume if you want history to survive redeploys; without
 one it still survives ordinary restarts and crashes.
 
-To clear history in a chat, use the `/clear` command.
+The Cheaper Inference and FreeAI presets each use a separate file next to
+`DB_PATH`, by default `history.db.cheaper-inference.db` and `history.db.freeai.db`.
+Switching back restores that provider's history. Changing the model within
+a preset keeps the same history. `/clear` clears the current chat in the active file only.
 
 ### Message Handling
 
@@ -488,7 +526,7 @@ API keys required — DNS is stubbed, so it runs offline.
   log files as sensitive anyway
 - **Set `ALLOWED_USERS` / `ALLOWED_GROUPS`.** Without them the bot answers
   anyone who finds it, on your API budget
-- Conversation history is stored unencrypted in SQLite at `DB_PATH`
+- Conversation history is stored unencrypted in [SQLite files](#conversation-history)
 - Per-user rate limiting is on by default (`RATE_LIMIT_PER_MINUTE=12`)
 - URL fetching refuses private, loopback, link-local, and reserved addresses,
   and re-checks every redirect hop. This is best-effort: DNS rebinding between
