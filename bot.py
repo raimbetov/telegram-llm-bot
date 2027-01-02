@@ -34,6 +34,7 @@ from dotenv import load_dotenv
 from formatting import markdown_to_html, split_for_send
 from storage import HistoryStore
 from llm import get_llm_provider, Message, BaseLLM
+from llm.providers import HOSTED_PROVIDERS
 from tools import (
     fetch_url,
     extract_urls,
@@ -217,40 +218,28 @@ store: HistoryStore = None
 def initialize_storage():
     """Open the history store."""
     global store
-    store = HistoryStore(DB_PATH)
+    # Switching to either hosted preset must not replay another provider's
+    # chat backlog or tool results. Keep existing deployments on DB_PATH.
+    path = DB_PATH
+    if LLM_PROVIDER in HOSTED_PROVIDERS and path not in ("", ":memory:"):
+        path = f"{path}.{LLM_PROVIDER}.db"
+    store = HistoryStore(path)
 
 
 def initialize_llm():
     """Initialize the LLM provider based on environment variables."""
     global llm
 
-    if not LLM_API_KEY:
-        raise ValueError("LLM_API_KEY environment variable is required")
+    options = {}
+    if LLM_PROVIDER not in HOSTED_PROVIDERS:
+        if not LLM_API_KEY:
+            raise ValueError("LLM_API_KEY environment variable is required")
+        defaults = {"anthropic": "claude-sonnet-5", "openai": "gpt-4o"}
+        model = LLM_MODEL or defaults.get(LLM_PROVIDER, os.getenv("LLM_MODEL", "gpt-4o"))
+        options = dict(api_key=LLM_API_KEY, model=model, base_url=LLM_BASE_URL)
 
-    # Set default models if not specified
-    if not LLM_MODEL:
-        if LLM_PROVIDER == "anthropic":
-            model = "claude-sonnet-5"
-        elif LLM_PROVIDER == "openai":
-            model = "gpt-4o"
-        else:
-            model = os.getenv("LLM_MODEL", "gpt-4o")
-    else:
-        model = LLM_MODEL
-
-    # Kill switch for deployments whose OpenAI-compatible endpoint implements
-    # function calling badly. Prefer flipping this over editing code.
-    supports_tools = ENABLE_TOOLS
-
-    llm = get_llm_provider(
-        provider=LLM_PROVIDER,
-        api_key=LLM_API_KEY,
-        model=model,
-        base_url=LLM_BASE_URL,
-        supports_tools=supports_tools,
-    )
-
-    logger.info(f"Initialized LLM provider: {LLM_PROVIDER} with model: {model} (tools: {supports_tools})")
+    llm = get_llm_provider(LLM_PROVIDER, supports_tools=ENABLE_TOOLS, **options)
+    logger.info(f"Initialized LLM provider: {LLM_PROVIDER} with model: {llm.model} (tools: {ENABLE_TOOLS})")
 
     # Log access control settings
     if ALLOWED_USERS or ALLOWED_GROUPS:

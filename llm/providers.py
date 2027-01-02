@@ -4,6 +4,7 @@ Concrete implementations of LLM providers.
 This module contains implementations for:
 - Anthropic (Claude)
 - OpenAI (GPT models)
+- Cheaper Inference and FreeAI (fixed endpoints and dedicated credentials)
 - OpenAI-compatible APIs (Nebius, SambaNova, Together, DeepSeek, Groq, etc.)
 
 Tool definitions are written once in Anthropic's canonical shape
@@ -14,6 +15,7 @@ into its own wire format. The same applies to tool call/result plumbing:
 
 import json
 import logging
+import os
 from typing import List, Dict, Any, Optional
 
 from llm.base import BaseLLM, Message, LLMResponse, ToolCall
@@ -245,6 +247,9 @@ class OpenAILLM(BaseLLM):
         except ImportError:
             raise ImportError("Please install openai: pip install openai")
 
+    def _create_completion(self, api_params):
+        return self.client.chat.completions.create(**api_params)
+
     def generate(
         self,
         messages: List[Message],
@@ -265,7 +270,7 @@ class OpenAILLM(BaseLLM):
             api_params["tools"] = _to_openai_tools(tools)
 
         try:
-            response = self.client.chat.completions.create(**api_params)
+            response = self._create_completion(api_params)
 
             message = response.choices[0].message
             content = message.content or ""
@@ -321,10 +326,89 @@ class OpenAICompatibleLLM(OpenAILLM):
         )
 
 
+class _HostedError(RuntimeError):
+    """Expose status for bot retries without logging the response body."""
+
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(f"Chat completion failed (HTTP {status_code})")
+
+
+class _HostedLLM(OpenAILLM):
+    """Reuse OpenAI message translation without inheriting its credentials."""
+
+    prefix: str
+    base_url: str
+    default_model: str
+    headers = None
+
+    def __init__(self, model: Optional[str] = None, **kwargs):
+        import openai
+
+        name = f"{self.prefix}_API_KEY"
+        key = os.getenv(name, "").strip(" ")
+        if not key or not key.isascii() or not key.isprintable() or " " in key:
+            raise ValueError(f"Set {name} to a valid API key")
+        if os.getenv("OPENAI_CUSTOM_HEADERS"):
+            raise ValueError("Unset OPENAI_CUSTOM_HEADERS before using this provider")
+
+        model = model or os.getenv(f"{self.prefix}_MODEL", "").strip() or self.default_model
+        BaseLLM.__init__(self, key, model, **kwargs)
+        self.client = openai.OpenAI(
+            api_key=key,
+            base_url=self.base_url,
+            default_headers=self.headers,
+            http_client=openai.DefaultHttpxClient(follow_redirects=False),
+            max_retries=0,  # generate_with_retry owns the retry budget
+        )
+        # The SDK otherwise forwards these values from OPENAI_* variables.
+        self.client.organization = self.client.project = None
+
+    def _create_completion(self, api_params):
+        import openai
+
+        if not self.supports_tool_calling():
+            api_params.pop("tools", None)
+        try:
+            response = super()._create_completion(api_params)
+        except openai.APIStatusError as exc:
+            raise _HostedError(exc.status_code) from None
+        except openai.APIConnectionError:
+            raise ConnectionError("Could not reach the chat API") from None
+        message = response.choices[0].message
+        if message.tool_calls and not api_params.get("tools"):
+            raise ValueError("Received an unexpected tool call")
+        if message.refusal:
+            message.content = message.refusal
+            message.tool_calls = None
+        return response
+
+
+class CheaperInferenceLLM(_HostedLLM):
+    prefix = "CHEAPER_INFERENCE"
+    base_url = "https://api.cheaperinference.com/v1"
+    default_model = "gpt-4.1-mini"
+    headers = {"x-ci-model-lock": "1"}
+
+
+class FreeAILLM(_HostedLLM):
+    prefix = "FREEAI"
+    base_url = "https://www.freeai.com/api/v1"
+    default_model = "auto/chat:free"
+
+    def _create_completion(self, api_params):
+        # Auto can choose models that reject custom sampling settings.
+        api_params.pop("temperature", None)
+        return super()._create_completion(api_params)
+
+
+HOSTED_PROVIDERS = {"cheaper-inference": CheaperInferenceLLM, "freeai": FreeAILLM}
+
+
 def get_llm_provider(
     provider: str,
-    api_key: str,
-    model: str,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
     base_url: Optional[str] = None,
     **kwargs
 ) -> BaseLLM:
@@ -332,8 +416,8 @@ def get_llm_provider(
     Factory function to get the appropriate LLM provider.
 
     Args:
-        provider: Provider name ('anthropic', 'openai', 'openai-compatible')
-        api_key: API key for the provider
+        provider: Provider name, including 'cheaper-inference' and 'freeai'
+        api_key: Required except for hosted presets, which use dedicated env vars
         model: Model name to use
         base_url: Base URL for OpenAI-compatible providers
         **kwargs: Additional provider-specific configuration
@@ -346,6 +430,14 @@ def get_llm_provider(
     """
     provider = provider.lower()
 
+    if provider in HOSTED_PROVIDERS:
+        if api_key is not None or base_url is not None:
+            raise ValueError(f"{provider} uses a dedicated key and a fixed endpoint")
+        return HOSTED_PROVIDERS[provider](model=model, **kwargs)
+
+    if api_key is None or model is None:
+        raise ValueError("api_key and model are required for this provider")
+
     if provider == "anthropic":
         return AnthropicLLM(api_key, model, **kwargs)
     elif provider == "openai":
@@ -357,5 +449,5 @@ def get_llm_provider(
     else:
         raise ValueError(
             f"Unsupported provider: {provider}. "
-            f"Supported providers: anthropic, openai, openai-compatible"
+            f"Supported providers: anthropic, openai, openai-compatible, {', '.join(HOSTED_PROVIDERS)}"
         )
